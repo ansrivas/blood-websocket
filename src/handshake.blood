@@ -295,41 +295,98 @@ pub fn accept_fields(
     }
 }
 
-/// Every value of header `name` joined with `, ` (RFC 9110 §5.3), or `None` when absent. List
-/// headers may span several lines; a repeated singleton such as `Sec-WebSocket-Key` becomes a
-/// list that then fails its own validation (RFC 6455 §11.3.1).
-priv fn combined_header(req: http.Request, name: str) -> Option<str> {
+/// Combined values of the WebSocket handshake headers, in wire order.
+priv struct HandshakeHeaders {
+    priv connection: Option<str>,
+    priv upgrade: Option<str>,
+    priv version: Option<str>,
+    priv key: Option<str>,
+    priv protocol: Option<str>,
+}
+
+/// Appends one more header line value to a combined field (", " separator, RFC 9110 §5.3).
+priv fn append_header_value(move existing: Option<str>, move value: str) -> Option<str> {
+    match move existing {
+        .None => Option.Some(value),
+        .Some(previous) => {
+            let out: str = previous
+            out.push(", ")
+            out.push(value)
+            Option.Some(out)
+        },
+    }
+}
+
+/// OWS-trimmed header value text; bytes outside UTF-8 become U+FFFD so a malformed value stays
+/// present and fails its field's own validation instead of looking absent.
+priv fn header_value_text(rx: [u8], from: u64, to: u64) -> str {
+    let lo: u64 = from
+    let hi: u64 = to
+    while lo < hi && (rx[lo] == 0x20u8 || rx[lo] == 0x09u8) { lo += 1u64 }
+    while hi > lo && (rx[hi - 1u64] == 0x20u8 || rx[hi - 1u64] == 0x09u8) { hi -= 1u64 }
+    try {
+        http.text(rx, lo, hi)?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(rx[lo..hi]),
+    }
+}
+
+/// Collects the five WebSocket handshake headers in one pass over the request head, combining
+/// repeated lines into comma-separated lists (RFC 9110 §5.3). A repeated singleton such as
+/// `Sec-WebSocket-Key` becomes a list that then fails its own validation (RFC 6455 §11.3.1).
+priv fn collect_handshake_headers(req: http.Request) -> HandshakeHeaders {
     let rx: [u8] = req.rx.view_of()
     let at: u64 = req.head.headers.off.to_u64()
     let end: u64 = at + req.head.headers.len.to_u64()
-    if end > rx.len { return Option.None }
-    let out: str = ""
-    let found: bool = false
-    while at < end {
-        let rest = std.bytes.Span { off: at.to_u32(), len: (end - at).to_u32() }
-        let span: std.bytes.Span = try { http.header_in(rx, rest, name)? } catch { std.NotFound { .. } => break }
-        let from: u64 = span.off.to_u64()
-        let to: u64 = from + span.len.to_u64()
-        let value: str = try { http.text(rx, from, to)? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(rx[from..to]) }
-        if found { out.push(", ") }
-        out.push(value)
-        found = true
-        at = http.line_end_of(rx, to, end) + 2u64
+    let out = HandshakeHeaders {
+        connection: Option.None,
+        upgrade: Option.None,
+        version: Option.None,
+        key: Option.None,
+        protocol: Option.None,
     }
-    if found { Option.Some(out) } else { Option.None }
+    if end > rx.len { return out }
+    while at < end {
+        let line_end: u64 = http.line_end_of(rx, at, end)
+        if line_end >= end { break }
+        let colon: u64 = http.token_end(rx, at, line_end)
+        if colon > at && colon < line_end && rx[colon] == 58u8 {
+            let value: str = header_value_text(rx, colon + 1u64, line_end)
+            if std.bytes.eq_ignore_ascii_case(rx, at, colon, "Connection") {
+                let previous: Option<str> = std.mem.take(mut out.connection)
+                out.connection = append_header_value(move previous, move value)
+            } else if std.bytes.eq_ignore_ascii_case(rx, at, colon, "Upgrade") {
+                let previous: Option<str> = std.mem.take(mut out.upgrade)
+                out.upgrade = append_header_value(move previous, move value)
+            } else if std.bytes.eq_ignore_ascii_case(rx, at, colon, "Sec-WebSocket-Version") {
+                let previous: Option<str> = std.mem.take(mut out.version)
+                out.version = append_header_value(move previous, move value)
+            } else if std.bytes.eq_ignore_ascii_case(rx, at, colon, "Sec-WebSocket-Key") {
+                let previous: Option<str> = std.mem.take(mut out.key)
+                out.key = append_header_value(move previous, move value)
+            } else if std.bytes.eq_ignore_ascii_case(rx, at, colon, "Sec-WebSocket-Protocol") {
+                let previous: Option<str> = std.mem.take(mut out.protocol)
+                out.protocol = append_header_value(move previous, move value)
+            }
+        }
+        at = line_end + 2u64
+    }
+    out
 }
 
 /// Validates a routed `pkg/http` request as a WebSocket upgrade and builds the `101` head.
 pub fn accept_request(req: http.Request, options: AcceptOptions) -> AcceptOutcome {
     let head_info: http.RequestHead = http.Request.head(req)
+    let headers = collect_handshake_headers(req)
+    let HandshakeHeaders { connection, upgrade, version, key, protocol } = headers
     accept_fields(
         http.Request.method(req),
         head_info.minor,
-        combined_header(req, "Connection"),
-        combined_header(req, "Upgrade"),
-        combined_header(req, "Sec-WebSocket-Version"),
-        combined_header(req, "Sec-WebSocket-Key"),
-        combined_header(req, "Sec-WebSocket-Protocol"),
+        connection,
+        upgrade,
+        version,
+        key,
+        protocol,
         options,
     )
 }

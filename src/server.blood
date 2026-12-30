@@ -98,7 +98,7 @@ pub fn ServerConnection.buffered_len(c: ServerConnection) -> u64 { c.ws.in_len()
 
 /// Whether the connection can still deliver messages.
 pub fn ServerConnection.can_read(c: ServerConnection) -> bool {
-    !c.finished && c.pending_failure is Option.None && c.ws.can_read()
+    !c.finished && !ServerConnection.ending(c)
 }
 
 /// Whether the connection can still accept outgoing messages.
@@ -112,7 +112,7 @@ pub fn ServerConnection.has_pending_reply(c: ServerConnection) -> bool { c.ws.ha
 
 /// A fatal error is pending, or the peer sent Close so no more messages are readable.
 priv fn ServerConnection.ending(c: ServerConnection) -> bool {
-    !c.can_read()
+    c.pending_failure is Option.Some(_) || !c.ws.can_read()
 }
 
 /// Whether this connection is only finishing up (draining a close reply, or delivering a fatal
@@ -128,7 +128,7 @@ pub fn ServerConnection.wants_read(c: ServerConnection) -> bool {
     if ServerConnection.ending(c) {
         return c.ws.out_len() == 0u64 && !c.ws.has_pending_reply()
     }
-    c.ws.can_read() && c.ws.out_len() < OUTBOX_HIGH_WATER
+    c.ws.out_len() < OUTBOX_HIGH_WATER
 }
 
 /// Whether an event-loop driver should watch for writable readiness to flush queued output.
@@ -326,7 +326,7 @@ pub fn ServerConnection.read_message_deferred(mut c: ServerConnection) -> ReadFl
 pub fn ServerConnection.queue_message(mut c: ServerConnection, move msg: Message) -> QueueFlow {
     // Closing/closed connections cannot accept new application messages even if their Close
     // reply is still waiting for out-buffer room.
-    if !c.can_write() { return QueueFlow.Closed }
+    if c.finished || !c.ws.can_write() { return QueueFlow.Closed }
     // Preserve control-frame ordering: move any pending Pong/Close reply into the out buffer
     // before appending application data so a reply never trails data queued in the same batch.
     let reply_err: Option<Error> = try {
