@@ -284,18 +284,18 @@ fixed-iteration samples after warmup. `MB/s = 10^6 bytes/s` (Blood's `blood benc
 
 | Operation | Payload | Blood (ns/iter) | Blood (MB/s) | Rust tungstenite (ns/iter) | Rust tungstenite (MB/s) | Blood / Rust throughput |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Frame encode, unmasked | 32 KiB | 301.3 | 108,757 | 372.1 | 88,074 | **1.23×** |
-| Frame encode, masked | 32 KiB | 551.1 | 59,459 | 801.5 | 40,883 | **1.45×** |
-| Frame decode, unmasked (full read path) | 32 KiB | 734.7 | 44,598 | 959.6 | 34,149 | **1.31×** |
-| Frame decode, masked (server unmask) | 32 KiB | 1,022.6 | 32,045 | 1,185.5 | 27,641 | **1.16×** |
-| Fragmented text read (16 × 256 B) | 4 KiB | 735.5 | 5,569 | 888.5 | 4,610 | **1.21×** |
-| Binary echo round-trip (protocol core) | 8 KiB | 679.8 | 12,051 | 1,127.8 | 7,264 | **1.66×** |
-| Binary echo round-trip (protocol core) | 64 B | 92.3 | 693 | 117.0 | 547 | **1.27×** |
-| Text echo round-trip (protocol core) | 64 B | 84.9 | 754 | 128.3 | 499 | **1.51×** |
+| Frame encode, unmasked | 32 KiB | 292.4 | 112,063 | 369.3 | 88,736 | **1.26×** |
+| Frame encode, masked | 32 KiB | 512.0 | 63,996 | 775.8 | 42,235 | **1.52×** |
+| Frame decode, unmasked (full read path) | 32 KiB | 702.3 | 46,658 | 921.8 | 35,548 | **1.31×** |
+| Frame decode, masked (server unmask) | 32 KiB | 1,001.0 | 32,736 | 1,116.1 | 29,360 | **1.12×** |
+| Fragmented text read (16 × 256 B) | 4 KiB | 722.9 | 5,666 | 832.0 | 4,923 | **1.15×** |
+| Binary echo round-trip (protocol core) | 8 KiB | 690.7 | 11,860 | 1,009.5 | 8,115 | **1.46×** |
+| Binary echo round-trip (protocol core) | 64 B | 87.1 | 734 | 111.7 | 573 | **1.28×** |
+| Text echo round-trip (protocol core) | 64 B | 83.5 | 767 | 123.8 | 517 | **1.48×** |
 
 > **How to read this table:** `Blood / Rust throughput` > 1 means Blood moves more bytes per
 > second; < 1 means Rust is faster. Lower ns/iter is better. The masked-encode row is the noisiest
-(Blood ranged 42,000-59,000 MB/s across runs).
+(Blood ranged 42,000-64,000 MB/s across runs).
 
 **Correction.** Earlier versions of this table claimed 15× on 64 B echoes and 3× on 8 KiB. That was
 mostly a harness artifact: tungstenite zero-fills its default 128 KiB read buffer before every
@@ -307,9 +307,9 @@ default settings does pay that zero-fill cost.)
 
 | Existing helper | Time (ns/iter) | Throughput (MB/s) | Why it differs from this library |
 | --- | ---: | ---: | --- |
-| `http.ws_encode_frame_into` unmasked 32 KiB | 297.5 | 110,134 | Same framing approach as our encoder |
-| `http.ws_decode_frame` unmasked 32 KiB | 413.5 | 79,244 | Parses a caller-owned slice directly; no stream buffer copy or owned payload |
-| `blood_websocket.apply_mask` (copy + mask) 32 KiB | 561.4 | 58,371 | SIMD 32-byte blocks + scalar tail |
+| `http.ws_encode_frame_into` unmasked 32 KiB | 286.6 | 114,339 | Same framing approach as our encoder |
+| `http.ws_decode_frame` unmasked 32 KiB | 411.8 | 79,573 | Parses a caller-owned slice directly; no stream buffer copy or owned payload |
+| `blood_websocket.apply_mask` (copy + mask) 32 KiB | 535.0 | 61,247 | SIMD 32-byte blocks + scalar tail |
 
 **Interpretation.** Blood now leads every measured microbenchmark. The largest gains came from:
 fused masked copy/XOR (`xor_key_into`, one pass with a 256-byte key pad) instead of copy then
@@ -328,17 +328,18 @@ reads, batched echo output). Rust server: thread-per-connection tungstenite
 
 | Metric | Workload | Blood HTTP echo | Rust tungstenite echo | Blood / Rust |
 | --- | --- | ---: | ---: | ---: |
-| Latency median | 64 B × 4000 sequential RTT | 15.3 µs | 15.3 µs | **1.00×** |
-| Latency p99 | 64 B × 4000 sequential RTT | 27.3 µs | 27.9 µs | **0.98×** |
-| Throughput, 1 conn | 32 KiB × window 32 | 3,435 MB/s | 3,213 MB/s | **1.07×** |
-| Throughput, 1 conn | 4 KiB × window 32 | 1,496 MB/s | 1,297 MB/s | **1.15×** |
-| Throughput, 1 conn | 1 KiB × window 128 | 322 MB/s | 304 MB/s | **1.06×** |
-| Throughput, 1 conn | 64 B × window 256 | 31.5 MB/s | 30.4 MB/s | **1.04×** |
-| Throughput, 8 conns | 16 KiB × window 16 | 4,661 MB/s | 2,887 MB/s | **1.61×** |
-| Throughput, 8 conns | 32 KiB × window 32 | 5,589 MB/s | 4,156 MB/s | **1.34×** |
+| Latency median | 64 B × 4000 sequential RTT | 10.8 µs | 10.6 µs | **1.02× slower** |
+| Latency p99 | 64 B × 4000 sequential RTT | 33.3 µs | 31.8 µs | **1.05× slower** |
+| Throughput, 1 conn | 32 KiB × window 32 | 2,481 MB/s | 2,634 MB/s | **0.94×** |
+| Throughput, 1 conn | 4 KiB × window 32 | 1,266 MB/s | 1,077 MB/s | **1.18×** |
+| Throughput, 1 conn | 1 KiB × window 128 | 319 MB/s | 303 MB/s | **1.05×** |
+| Throughput, 1 conn | 64 B × window 256 | 31.1 MB/s | 29.1 MB/s | **1.07×** |
+| Throughput, 8 conns | 16 KiB × window 16 | 4,480 MB/s | 2,718 MB/s | **1.65×** |
+| Throughput, 8 conns | 32 KiB × window 32 | 5,013 MB/s | 4,177 MB/s | **1.20×** |
 
 > **How to read this table:** “Blood / Rust” is Blood ÷ Rust (latency: lower is better;
-> throughput: higher is better). Single-connection leads under ~10% are within run-to-run noise.
+> throughput: higher is better). Leads under ~10% are within run-to-run noise here: the 32 KiB
+> single-connection row has ranged 0.92×-1.07× across runs.
 
 **Timeline of the e2e fix (same box):**
 
@@ -346,7 +347,7 @@ reads, batched echo output). Rust server: thread-per-connection tungstenite
 | --- | ---: | ---: | ---: | ---: |
 | Old `Exchange + 1 ms Ticker` driver | 1.16 ms | 720 MB/s | 93 MB/s | 1,812 MB/s |
 | Dedicated poller thread (no batching) | 15.7 µs | 3,845 MB/s | 1,414 MB/s | 2,823 MB/s |
-| Poller + direct recv + batched echo + fused mask/UTF-8/header fast paths | **15.3 µs** | **3,435 MB/s** | **1,496 MB/s** | **4,661 MB/s** |
+| Poller + direct recv + batched echo + fused mask/UTF-8/header fast paths | **10.8 µs** | **2,481 MB/s** | **1,266 MB/s** | **4,480 MB/s** |
 
 The old Ticker design polled detached sockets only once per ~1 ms tick (detached from `pkg/http`'s
 reactor poller), capping closed-loop RTT and throughput. The new driver keeps the HTTP handshake on
