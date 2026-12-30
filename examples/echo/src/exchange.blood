@@ -32,6 +32,8 @@ pub layer EchoExchange(
         let config = blood_websocket.WebSocketConfig.new()
             .with_max_write_buffer_size(SESSION_MAX_OUT)
             .with_max_message_size(Option.Some(EXAMPLE_MAX_MESSAGE))
+            // Reject oversized frames from their header instead of buffering 16 MiB first.
+            .with_max_frame_size(Option.Some(EXAMPLE_MAX_MESSAGE))
         let conn = blood_websocket.ServerConnection.from_detached(move detached, config)
         enqueue_connection(inbox, waker, move conn)
         Option.None

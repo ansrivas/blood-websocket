@@ -87,9 +87,11 @@ pub fn FrameCodec.consume_out(mut c: FrameCodec, n: u64) {
     if n >= c.out_buffer.len() { c.out_buffer.clear() } else if n > 0u64 { c.out_buffer.consume(n) }
 }
 
-/// Drops all queued outgoing bytes (e.g. after a fatal write error).
-pub fn FrameCodec.clear_out(mut c: FrameCodec) {
-    c.out_buffer.clear()
+/// Drops all buffered input, including a partially received frame.
+pub fn FrameCodec.clear_in(mut c: FrameCodec) {
+    c.in_buffer.clear()
+    c.head = 0u64
+    c.pending = Option.None
 }
 
 /// Whether `c` has a parsed header awaiting payload bytes.

@@ -42,6 +42,16 @@ priv fn close_error(move f: Frame) -> Option<Error> {
     }
 }
 
+test "frame header defaults mirror tungstenite" {
+    let d = FrameHeader.new()
+    assert d.is_final
+    assert !d.rsv1
+    assert !d.rsv2
+    assert !d.rsv3
+    assert d.opcode is .Control(.Close)
+    assert d.mask is Option.None
+}
+
 test "parses the tungstenite sample frame header" {
     let raw: [u8] = [0x82u8, 0x07u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8]
     let p: ParsedHeader = parse_or_empty(raw)
@@ -98,8 +108,12 @@ test "round-trips payload lengths with and without mask" {
     let sizes: [u64; 5] = [0u64, 125u64, 126u64, 65535u64, 65536u64]
     for len in sizes {
         for masked in [false, true] {
+            let expected: std.bytes.Bytes = std.bytes.Bytes.zeroed(len)
+            if len > 0u64 { expected.set(0u64, 7u8) }
+            if len > 1u64 { expected.set(len - 1u64, 9u8) }
             let payload: std.bytes.Bytes = std.bytes.Bytes.zeroed(len)
             if len > 0u64 { payload.set(0u64, 7u8) }
+            if len > 1u64 { payload.set(len - 1u64, 9u8) }
             let h = FrameHeader {
                 is_final: true,
                 rsv1: false,
@@ -114,15 +128,15 @@ test "round-trips payload lengths with and without mask" {
             assert p.length == len
             assert (p.header.mask is Option.Some(_)) == masked
             assert encoded.len() == p.consumed + len
+            assert Frame.len(f) == encoded.len()
+            assert Frame.len(f) == p.consumed + len
             let raw: [u8] = encoded.view_of()
             let body: std.bytes.Bytes = std.bytes.Bytes.new()
             body.push_bytes(raw[p.consumed..p.consumed + len])
             if masked {
                 apply_mask(mut body.slice_mut(0u64, len), [1u8, 2u8, 3u8, 4u8])
             }
-            if len > 0u64 {
-                assert body.byte(0u64) == 7u8
-            }
+            assert body.view_of() == expected.view_of()
         }
     }
 }
@@ -137,8 +151,8 @@ test "close frame round-trips code and reason" {
 
 test "close frame edge cases" {
     let empty = Frame.close(Option.None)
-    let none: Option<CloseFrame> = try { empty.into_close()? } catch { _ => Option.None }
-    assert none is Option.None
+    let r: Result<Option<CloseFrame>, Error> = try { .Ok(empty.into_close()?) } catch { e => .Err(e) }
+    assert r is .Ok(Option.None)
     let one = Frame.from_payload(FrameHeader { opcode: .Control(.Close), ..FrameHeader.new() }, std.bytes.Bytes.from_vec(b"\x03"))
     let bad = close_error(move one)
     assert bad is Option.Some(Error.Protocol { error: ProtocolError.InvalidCloseSequence })

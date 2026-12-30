@@ -127,11 +127,20 @@ pub fn IncompleteMessage.extend(mut m: IncompleteMessage, tail: [u8], size_limit
     let my_size: u64 = m.data.len()
     let portion: u64 = tail.len
     if my_size > max_size || portion > max_size - my_size {
-        let size: u64 = if my_size > max_size { my_size } else { my_size + portion }
+        let size: u64 = if portion > std.u64.MAX - my_size { std.u64.MAX } else { my_size + portion }
         fail capacity_too_long(size, max_size)
     }
     if m.kind is MessageType.Text && !m.validator.extend(tail) {
-        fail Error.Utf8 { at: my_size }
+        let check: std.bytes.Bytes = std.bytes.Bytes.with_capacity(my_size + portion)
+        check.push_bytes(m.data.view_of())
+        check.push_bytes(tail)
+        let at: u64 = try {
+            std.bytes.validate_utf8(check.view_of())?
+            my_size + portion
+        } catch {
+            std.Malformed { at } => at,
+        }
+        fail Error.Utf8 { at }
     }
     m.data.push_bytes(tail)
 }

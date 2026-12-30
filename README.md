@@ -28,7 +28,7 @@ tungstenite-style protocol core and an `http` upgrade/session adapter:
 
 ```sh
 make check          # blood check
-make test           # 90 unit tests
+make test           # 105 unit tests
 make build          # ./echo (HTTP server + WebSocket echo on /ws)
 make e2e            # tests/e2e.py live checks
 make bench          # Blood microbenchmarks (blood bench)
@@ -56,7 +56,7 @@ src/protocol.blood              Role, WebSocketConfig, WebSocket state machine (
 src/handshake.blood             server accept, 101 head, rejection mapping
 src/client_handshake.blood      client request generation + response verification
 src/server.blood                ServerConnection over a detached pkg/http socket
-src/*_tests.blood               unit tests (90)
+src/*_tests.blood               unit tests (105)
 examples/echo/                  HTTP server echo example (Exchange + dedicated poller thread)
 bench/                          Blood microbenchmarks; bench/rust/ tungstenite counterparts
 tests/e2e.py                    live socket checks (stdlib Python only)
@@ -157,9 +157,14 @@ Notes on the server seam:
   `400`, and unsupported/missing `Sec-WebSocket-Version` with `426` plus
   `Sec-WebSocket-Version: 13`.
 - On a fatal protocol error (`Error.Protocol`, `Error.Utf8`, `Error.Capacity`), `ServerConnection`
-  queues a best-effort Close frame with `1002`/`1007`/`1009`, drains it before dropping the
-  descriptor, and only then reports `ReadFlow.Failed`; a clean close waits for the peer Close
-  reply/ack to leave the out buffer before `ReadFlow.Closed`.
+  queues a Close frame (`1002`/`1007`/`1009`) behind output it already accepted, drains it,
+  half-closes the socket, and discards input until the peer hangs up; only then does it report
+  `ReadFlow.Failed`. Closing earlier would make TCP reset the connection and could destroy the
+  Close frame. A clean close initiated by the peer ends the same way before `ReadFlow.Closed`.
+  **Drivers must bound this**: `needs_drain` is true throughout (and then exactly one of
+  `wants_read`/`wants_write` is), and the example drops the connection after 5 s.
+- Repeated `Connection` / `Upgrade` / `Sec-WebSocket-Protocol` header lines are combined into one list; a
+  repeated `Sec-WebSocket-Key` or `Sec-WebSocket-Version` is rejected.
 
 ## Client support
 
@@ -217,7 +222,9 @@ Deliberate differences:
   overwrite them. Raw `Message.Frame` validates RSV/opcode/control size/Close payload, forces
   server frames unmasked and client frames masked, and tracks outbound fragmentation ordering.
   Servers and clients wait for Close replies/out-buffer bytes to drain before reporting clean
-  termination; a fatal error never appends a Close mid-frame after a partial write.
+  termination. Like tungstenite, nothing is sent after our own Close, so a Ping that crosses it
+  stays unanswered (RFC 6455 §5.5.2 read literally asks for a Pong, but peers that stop at Close,
+  tungstenite included, treat one as a protocol error).
 - **426 hint headers.** The rejection helpers add `Sec-WebSocket-Version: 13`,
   `Upgrade: websocket`, and `Connection: Upgrade` per RFC 9110 §15.5.22. Note `pkg/http`'s normal
   `Outcome.Reply` serializer strips hop-by-hop `Upgrade`/`Connection` headers from the wire; the
@@ -228,25 +235,26 @@ Deliberate differences:
 
 ## Tests
 
-- `blood test` — 90 unit tests: opcode/close-code classification, masking reference vectors,
+- `blood test` — 105 unit tests: opcode/close-code classification, masking reference vectors,
   frame header parse/format edge cases (minimal lengths, reserved opcodes, close payloads),
   streaming UTF-8 (split codepoints, overlong/surrogate/out-of-range), frame codec fragmentation
   and limits, message reassembly, full protocol sequence from tungstenite's `receive_messages`
   test, size limits, all protocol-error paths, close handshake both roles (including draining
-  Close replies before termination, ping responses after sending Close, and validating disallowed
+  Close replies before termination, silence after sending Close, and validating disallowed
   close codes when we initiated close), queueing/masking/limits (pending-reply preservation,
   fresh client keys, non-overwritable explicit Pong, raw-frame wire/fragmentation checks,
   retryable Close on full buffer), handshake acceptance/rejection/subprotocols, duplicate and
   invalid client targets, unsolicited-extension rejection, 426 hint headers, and a parsed
   `pkg/http` `Request` integration test.
-- `tests/e2e.py` — 8 live groups against `./echo`: handshake variants, a frame pipelined in the
+- `tests/e2e.py` — 12 live groups against `./echo`: handshake variants, a frame pipelined in the
   same TCP write as the handshake, rejections (`400`/`405`/`426`/`404`), text/binary/large
   (>64 KiB)/fragmented echo, ping/pong and interleaved control frames (Pong before data when
   sent together), clean close handshake (then EOF), protocol-error Close frames (`1002`
   unmasked/malformed/oversized control/disallowed close status, `1007` invalid UTF-8 including
   across fragments, `1009` message over the example's 1 MiB cap) followed by EOF, 400 pipelined
-  messages in one write (exercises buffered batch rescanning), paused-reader backpressure, and 8
-  concurrent clients.
+  messages in one write (exercises buffered batch rescanning), paused-reader backpressure, Close
+  delivery after errors (earlier echoes kept, no TCP reset, drop deadline), an error under 40 MiB
+  of backpressure, clean close with trailing bytes and prompt EOF, and 8 concurrent clients.
 
 ## Benchmarks and comparisons
 
@@ -274,58 +282,63 @@ Same payloads and comparison layer on one machine. Blood uses `blood_ws_bench`
 Medians of a fresh `blood bench --samples 15` run (Blood 0.0.28 `-O3`); Rust medians of 7
 fixed-iteration samples after warmup. `MB/s = 10^6 bytes/s` (Blood's `blood bench` convention).
 
-| Operation | Payload | Blood (ns/iter) | Blood (MB/s) | Rust tungstenite (ns/iter) | Rust tungstenite (MB/s) | Blood / Rust throughput | Verdict |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| Frame encode, unmasked | 32 KiB | 290.6 | 112,743 | 345.0 | 94,991 | **1.19×** | Blood faster |
-| Frame encode, masked | 32 KiB | 600.7 | 54,548 | 735.0 | 44,583 | **1.22×** | Blood faster |
-| Frame decode, unmasked (full read path) | 32 KiB | 682.0 | 48,044 | 921.4 | 35,565 | **1.35×** | Blood faster |
-| Frame decode, masked (server unmask) | 32 KiB | 1,096.4 | 29,886 | 1,727.9 | 18,965 | **1.58×** | Blood faster |
-| Fragmented text read (16 × 256 B) | 4 KiB | 695.3 | 5,891 | 1,537.6 | 2,664 | **2.21×** | Blood 2.2× faster |
-| Binary echo round-trip (protocol core) | 8 KiB | 613.3 | 13,357 | 1,857.4 | 4,411 | **3.03×** | Blood 3.0× faster |
-| Binary echo round-trip (protocol core) | 64 B | 75.1 | 852 | 1,134.7 | 56 | **15.1×** | Blood 15× faster |
-| Text echo round-trip (protocol core) | 64 B | 73.3 | 874 | 1,144.7 | 56 | **15.6×** | Blood 15.6× faster |
+| Operation | Payload | Blood (ns/iter) | Blood (MB/s) | Rust tungstenite (ns/iter) | Rust tungstenite (MB/s) | Blood / Rust throughput |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Frame encode, unmasked | 32 KiB | 301.3 | 108,757 | 372.1 | 88,074 | **1.23×** |
+| Frame encode, masked | 32 KiB | 551.1 | 59,459 | 801.5 | 40,883 | **1.45×** |
+| Frame decode, unmasked (full read path) | 32 KiB | 734.7 | 44,598 | 959.6 | 34,149 | **1.31×** |
+| Frame decode, masked (server unmask) | 32 KiB | 1,022.6 | 32,045 | 1,185.5 | 27,641 | **1.16×** |
+| Fragmented text read (16 × 256 B) | 4 KiB | 735.5 | 5,569 | 888.5 | 4,610 | **1.21×** |
+| Binary echo round-trip (protocol core) | 8 KiB | 679.8 | 12,051 | 1,127.8 | 7,264 | **1.66×** |
+| Binary echo round-trip (protocol core) | 64 B | 92.3 | 693 | 117.0 | 547 | **1.27×** |
+| Text echo round-trip (protocol core) | 64 B | 84.9 | 754 | 128.3 | 499 | **1.51×** |
 
 > **How to read this table:** `Blood / Rust throughput` > 1 means Blood moves more bytes per
-> second; < 1 means Rust is faster. Lower ns/iter is better.
+> second; < 1 means Rust is faster. Lower ns/iter is better. The masked-encode row is the noisiest
+(Blood ranged 42,000-59,000 MB/s across runs).
+
+**Correction.** Earlier versions of this table claimed 15× on 64 B echoes and 3× on 8 KiB. That was
+mostly a harness artifact: tungstenite zero-fills its default 128 KiB read buffer before every
+read, and the Rust harness dropped its output `Vec` each iteration. The Rust side now uses a read
+buffer sized to the workload and reuses its allocations. (An application running tungstenite with
+default settings does pay that zero-fill cost.)
 
 **In-language `pkg/http` baseline** (same Blood run, not a Rust comparison):
 
 | Existing helper | Time (ns/iter) | Throughput (MB/s) | Why it differs from this library |
 | --- | ---: | ---: | --- |
-| `http.ws_encode_frame_into` unmasked 32 KiB | 277.3 | 118,186 | Same framing approach as our encoder |
-| `http.ws_decode_frame` unmasked 32 KiB | 582.3 | 56,273 | Parses a caller-owned slice directly; no stream buffer copy or owned payload |
-| `blood_websocket.apply_mask` (copy + mask) 32 KiB | 531.4 | 61,659 | SIMD 32-byte blocks + scalar tail |
+| `http.ws_encode_frame_into` unmasked 32 KiB | 297.5 | 110,134 | Same framing approach as our encoder |
+| `http.ws_decode_frame` unmasked 32 KiB | 413.5 | 79,244 | Parses a caller-owned slice directly; no stream buffer copy or owned payload |
+| `blood_websocket.apply_mask` (copy + mask) 32 KiB | 561.4 | 58,371 | SIMD 32-byte blocks + scalar tail |
 
 **Interpretation.** Blood now leads every measured microbenchmark. The largest gains came from:
 fused masked copy/XOR (`xor_key_into`, one pass with a 256-byte key pad) instead of copy then
 second-pass masking; SIMD whole-chunk UTF-8 fast path in the streaming validator; stack-buffer
 frame headers (one `push_bytes` instead of several `push_byte`s); direct text encode without an
-intermediate `Bytes` copy; and a cursor-based frame codec that keeps its input buffer. The 64-byte
-echo rows show the sans-I/O core advantage most clearly (no stream wrapper/allocation per message),
-while the 8 KiB echo keeps the same protocol layer comparison.
+intermediate `Bytes` copy; and a cursor-based frame codec that keeps its input buffer.
 
 ### 2. End-to-end echo — Blood HTTP-server example vs Rust tungstenite server
 
 Driven by the same Rust tungstenite client (`bench/rust/src/bin/loadgen.rs`), warmup before each
-timed phase, 3 throughput rounds per scenario and 7 latency rounds (4000 RTT each) with
+timed phase, 9 throughput and 9 latency rounds (`ROUNDS=9 LATENCY_ROUNDS=9`, 4000 RTT each) with
 alternating Blood/Rust order, medians reported (`./scripts/bench_e2e.py`). Blood server: `./echo`
 (`pkg/http` Exchange + one dedicated poller thread for upgraded sockets; `Ticker.None`, 256 KiB
 reads, batched echo output). Rust server: thread-per-connection tungstenite
 (`bench/rust/src/bin/echo_server.rs`). `MB/s = 10^6 echoed payload bytes/s`.
 
-| Metric | Workload | Blood HTTP echo | Rust tungstenite echo | Blood / Rust | Notes |
-| --- | --- | ---: | ---: | ---: | --- |
-| Latency median | 64 B × 4000 sequential RTT | 15.4 µs | 15.3 µs | **1.003× slower** | Parity; event-driven poller (20-round check: 15.25 vs 15.23 µs) |
-| Latency p99 | 64 B × 4000 sequential RTT | 27.1 µs | 28.0 µs | **0.969×** | Within run-to-run noise |
-| Throughput, 1 conn | 32 KiB × window 32 | 3,846.2 MB/s | 3,577.9 MB/s | **1.07×** | Blood ahead |
-| Throughput, 1 conn | 4 KiB × window 32 | 1,744.5 MB/s | 1,438.8 MB/s | **1.21×** | Blood ahead |
-| Throughput, 1 conn | 1 KiB × window 128 | 480.3 MB/s | 428.9 MB/s | **1.12×** | Blood ahead |
-| Throughput, 1 conn | 64 B × window 256 | 35.5 MB/s | 32.2 MB/s | **1.10×** | Blood ahead |
-| Throughput, 8 conns | 16 KiB × window 16 | 5,069.3 MB/s | 2,873.7 MB/s | **1.76×** | Blood ahead |
-| Throughput, 8 conns | 32 KiB × window 32 | 4,711.1 MB/s | 4,057.2 MB/s | **1.16×** | Blood ahead |
+| Metric | Workload | Blood HTTP echo | Rust tungstenite echo | Blood / Rust |
+| --- | --- | ---: | ---: | ---: |
+| Latency median | 64 B × 4000 sequential RTT | 15.3 µs | 15.3 µs | **1.00×** |
+| Latency p99 | 64 B × 4000 sequential RTT | 27.3 µs | 27.9 µs | **0.98×** |
+| Throughput, 1 conn | 32 KiB × window 32 | 3,435 MB/s | 3,213 MB/s | **1.07×** |
+| Throughput, 1 conn | 4 KiB × window 32 | 1,496 MB/s | 1,297 MB/s | **1.15×** |
+| Throughput, 1 conn | 1 KiB × window 128 | 322 MB/s | 304 MB/s | **1.06×** |
+| Throughput, 1 conn | 64 B × window 256 | 31.5 MB/s | 30.4 MB/s | **1.04×** |
+| Throughput, 8 conns | 16 KiB × window 16 | 4,661 MB/s | 2,887 MB/s | **1.61×** |
+| Throughput, 8 conns | 32 KiB × window 32 | 5,589 MB/s | 4,156 MB/s | **1.34×** |
 
 > **How to read this table:** “Blood / Rust” is Blood ÷ Rust (latency: lower is better;
-> throughput: higher is better).
+> throughput: higher is better). Single-connection leads under ~10% are within run-to-run noise.
 
 **Timeline of the e2e fix (same box):**
 
@@ -333,7 +346,7 @@ reads, batched echo output). Rust server: thread-per-connection tungstenite
 | --- | ---: | ---: | ---: | ---: |
 | Old `Exchange + 1 ms Ticker` driver | 1.16 ms | 720 MB/s | 93 MB/s | 1,812 MB/s |
 | Dedicated poller thread (no batching) | 15.7 µs | 3,845 MB/s | 1,414 MB/s | 2,823 MB/s |
-| Poller + direct recv + batched echo + fused mask/UTF-8/header fast paths | **15.4 µs** | **3,846 MB/s** | **1,745 MB/s** | **5,069 MB/s** |
+| Poller + direct recv + batched echo + fused mask/UTF-8/header fast paths | **15.3 µs** | **3,435 MB/s** | **1,496 MB/s** | **4,661 MB/s** |
 
 The old Ticker design polled detached sockets only once per ~1 ms tick (detached from `pkg/http`'s
 reactor poller), capping closed-loop RTT and throughput. The new driver keeps the HTTP handshake on
@@ -346,10 +359,7 @@ control replies are flushed in order before batched data (verified by e2e). For 
 path now sends the contiguous out buffer with a single `send_from` instead of `writev`, admits
 new upgrades on their wake event instead of locking the inbox every loop, blocks indefinitely
 while idle instead of waking on a 100 ms slice, and avoids clock calls/drain scans when no
-connection is draining. The remaining ~0.1 µs median and ~0.5 µs minimum gap versus Rust is the
-extra poller readiness syscall (`Poll.wait` + `recv`) relative to Rust's thread-per-connection
-blocking `read`; eliminating it would require switching the example to blocking workers and
-losing non-blocking multiplexing/backpressure.
+connection is draining.
 
 ## License
 

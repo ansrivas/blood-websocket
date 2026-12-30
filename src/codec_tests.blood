@@ -6,8 +6,8 @@ priv fn policy_of(unmask: bool, accept: bool) -> MaskPolicy {
     else { MaskPolicy.ServerStrict }
 }
 
-priv fn pull(mut c: FrameCodec, max: Option<u64>, unmask: bool, accept: bool) -> Option<Frame> {
-    let r: Option<Frame> = try { c.next_frame(max, policy_of(unmask, accept))? } catch { _ => Option.None }
+priv fn pull(mut c: FrameCodec, max: Option<u64>, unmask: bool, accept: bool) -> Option<Frame> fails { Error } {
+    let r: Option<Frame> = c.next_frame(max, policy_of(unmask, accept))?
     r
 }
 
@@ -28,27 +28,27 @@ test "decodes two frames from one buffer and stops at partial third" {
     ]
     let codec = FrameCodec.new()
     codec.push_in(raw)
-    let .Some(f1) = pull(mut codec, Option.None, false, false) else { assert false; return }
+    let .Some(f1) = pull(mut codec, Option.None, false, false)? else { assert false; return }
     assert Frame.payload(f1) == b"\x01\x02\x03\x04\x05\x06\x07"
-    let .Some(f2) = pull(mut codec, Option.None, false, false) else { assert false; return }
+    let .Some(f2) = pull(mut codec, Option.None, false, false)? else { assert false; return }
     assert Frame.payload(f2) == b"\x03\x02\x01"
-    assert pull(mut codec, Option.None, false, false) is Option.None
+    assert pull(mut codec, Option.None, false, false)? is Option.None
     assert codec.in_len() == 1u64
 }
 
 test "frame split across pushes completes only on last byte" {
     let codec = FrameCodec.new()
     codec.push_in(b"\x82\x05he")
-    assert pull(mut codec, Option.None, false, false) is Option.None
+    assert pull(mut codec, Option.None, false, false)? is Option.None
     codec.push_in(b"llo")
-    let .Some(f) = pull(mut codec, Option.None, false, false) else { assert false; return }
+    let .Some(f) = pull(mut codec, Option.None, false, false)? else { assert false; return }
     assert Frame.payload(f) == b"hello"
 }
 
 test "from_partially_read handles pipelined handshake tail bytes" {
     let codec = FrameCodec.from_partially_read(std.bytes.Bytes.from_vec(b"\x82\x07\x01"))
     codec.push_in(b"\x02\x03\x04\x05\x06\x07")
-    let .Some(f) = pull(mut codec, Option.None, false, false) else { assert false; return }
+    let .Some(f) = pull(mut codec, Option.None, false, false)? else { assert false; return }
     assert Frame.payload(f) == b"\x01\x02\x03\x04\x05\x06\x07"
 }
 
@@ -66,7 +66,7 @@ test "server rejects unmasked frames unless configured otherwise" {
     assert pull_error(mut codec, Option.None, true, false) is Option.Some(Error.Protocol { error: ProtocolError.UnmaskedFrameFromClient })
     let codec2 = FrameCodec.new()
     codec2.push_in(raw)
-    assert pull(mut codec2, Option.None, true, true) is Option.Some(_)
+    assert pull(mut codec2, Option.None, true, true)? is Option.Some(_)
 }
 
 test "server unmasks masked client frames and clears the mask bit" {
@@ -75,7 +75,7 @@ test "server unmasks masked client frames and clears the mask bit" {
     let wire: std.bytes.Bytes = Frame.to_bytes(masked)
     let codec = FrameCodec.new()
     codec.push_in(wire.view_of())
-    let .Some(f) = pull(mut codec, Option.None, true, false) else { assert false; return }
+    let .Some(f) = pull(mut codec, Option.None, true, false)? else { assert false; return }
     assert !Frame.is_masked(f)
     assert Frame.payload(f) == b"abc"
 }
@@ -86,7 +86,7 @@ test "client keeps masked frames intact so protocol can reject them" {
     let wire: std.bytes.Bytes = Frame.to_bytes(masked)
     let codec = FrameCodec.new()
     codec.push_in(wire.view_of())
-    let .Some(f) = pull(mut codec, Option.None, false, false) else { assert false; return }
+    let .Some(f) = pull(mut codec, Option.None, false, false)? else { assert false; return }
     assert Frame.is_masked(f)
 }
 

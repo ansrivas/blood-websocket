@@ -34,7 +34,7 @@ test "fragmented binary reassembles and enforces the limit" {
     m.extend(b"abc", Option.Some(10u64))?
     m.extend(b"def", Option.Some(10u64))?
     assert m.len() == 6u64
-    let done = m.complete() ?? return
+    let done = m.complete()?
     assert done.is_binary()
     assert done.len() == 6u64
 
@@ -53,7 +53,7 @@ test "fragmented text validates utf8 across fragment boundaries" {
     let m = IncompleteMessage.new(.Text)
     m.extend(b"hi \xf0\x9f", Option.None)?
     m.extend(b"\x98\x80", Option.None)?
-    let done = m.complete() ?? return
+    let done = m.complete()?
     match done {
         Message.Text(s) => assert s == "hi 😀",
         _ => assert false,
@@ -83,4 +83,59 @@ test "message into_data and into_text round-trip each variant" {
     assert (c.into_text() ?? "x") == "bye"
     let e = Message.Close(Option.None)
     assert e.into_data().len() == 0u64
+}
+
+test "capacity error reports total size when limit is tightened" {
+    let m = IncompleteMessage.new(.Binary)
+    m.extend(b"12345", Option.Some(5u64))?
+    let got: Option<Error> = try {
+        m.extend(b"6", Option.Some(4u64))?
+        Option.None
+    } catch {
+        e => Option.Some(e)
+    }
+    match got {
+        .Some(Error.Capacity { error }) => match error {
+            CapacityError.MessageTooLong { size, max } => {
+                assert size == 6u64
+                assert max == 4u64
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+/// UTF-8 error offset for `bytes` sent as one frame, or split into two fragments at `cut`.
+priv fn utf8_error_at(bytes: [u8], cut: Option<u64>) -> Option<u64> {
+    try {
+        match cut {
+            .Some(k) => {
+                let m = IncompleteMessage.new(.Text)
+                m.extend(bytes[0..k], Option.None)?
+                m.extend(bytes[k..bytes.len], Option.None)?
+                let _ = m.complete()?
+            },
+            .None => {
+                let whole = std.bytes.Bytes.new()
+                whole.push_bytes(bytes)
+                let _ = Message.into_text(Message.Binary(whole.into_vec()))?
+            },
+        }
+        Option.None
+    } catch {
+        Error.Utf8 { at } => Option.Some(at),
+        _ => Option.None,
+    }
+}
+
+test "fragmented text reports the same utf8 error offset as a single frame" {
+    let cases: [[u8]; 4] = [b"abcde\xff", b"ok \xe2\x82\xff", b"abc\xe2\x82", b"\xf0\x9f\x98"]
+    for bytes in cases {
+        let want = utf8_error_at(bytes, Option.None)
+        assert want is Option.Some(_)
+        for cut in 0u64..bytes.len + 1u64 {
+            assert utf8_error_at(bytes, Option.Some(cut)) == want
+        }
+    }
 }

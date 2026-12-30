@@ -295,9 +295,9 @@ pub fn WebSocket.poll_message(mut ws: WebSocket, reply_mask: Option<[u8; 4]>) ->
                     },
                     Control.Ping => {
                         let data: Vec<u8> = Frame.into_payload(move frame).into_vec()
-                        // RFC 6455 §5.5.2: reply to Ping until a Close frame has been received
-                        // (sending our own Close does not stop Pong responses).
-                        if ws.state is State.Active || ws.state is State.ClosedByUs {
+                        // Like tungstenite, send nothing after our own Close: peers stop reading
+                        // there and may treat a trailing Pong as a protocol error.
+                        if ws.state is State.Active {
                             let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len())
                             payload.push_bytes(data)
                             ws.set_additional(Frame.pong(payload))
@@ -557,6 +557,14 @@ pub fn WebSocket.close(mut ws: WebSocket, code: Option<CloseFrame>, mask: Option
     Frame.set_mask(mut frame, hh.mask)
     ws.state = .ClosedByUs
     ws.codec.buffer_frame_forced(frame)
+}
+
+/// Fails the connection: queues `frame` behind whatever is already buffered, ignoring the out cap
+/// (a control frame is small and bounded), and drops any unsent automatic Pong.
+priv fn abort_with_close(mut ws: WebSocket, move frame: CloseFrame) {
+    ws.additional_send = Option.None
+    ws.state = .ClosedByUs
+    ws.codec.buffer_frame_forced(Frame.close(Option.Some(move frame)))
 }
 
 /// Whether automatic replies (Pong/Close) are still waiting for out-buffer space.

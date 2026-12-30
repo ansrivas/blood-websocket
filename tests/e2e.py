@@ -145,9 +145,8 @@ def connect(port, **kw):
 
 
 def test_handshake_variants(port):
-    sock, raw, headers = connect(port, extra_headers=["Connection: keep-alive, Upgrade"])
-    # Duplicate Connection header: first is "Upgrade", second ignored by http.header lookup;
-    # still accepted here because the first header has the token.
+    # Repeated Connection headers form one list.
+    sock, raw, headers = connect(port, extra_headers=["Connection: keep-alive"])
     sock.close()
 
     sock, raw, headers = connect(port, extra_headers=["Sec-WebSocket-Protocol: chat, superchat"])
@@ -371,6 +370,69 @@ def test_paused_reader_backpressure(port):
     sock.close()
 
 
+def test_error_close_delivery(port):
+    # A valid message followed by a bad frame in one write: echo first, then Close 1002.
+    sock, raw, _ = connect(port)
+    sock.sendall(encode_frame(0x1, b"valid") + b"\x81\x02hi")
+    _, op, _, payload = raw.read_frame()
+    assert op == 0x1 and payload == b"valid", (op, payload)
+    assert_close_code(raw, 1002)
+    assert raw.expect_closed()
+    sock.close()
+
+    # Oversized frame rejected from its header while the client keeps sending: the client must
+    # get Close 1009 and a clean EOF, never a TCP reset caused by unread input.
+    sock, raw, _ = connect(port)
+    sock.sendall(b"\x82\xff" + struct.pack(">Q", 17 << 20) + b"abcd")
+    for _ in range(64):
+        sock.sendall(b"x" * 65536)
+    assert_close_code(raw, 1009)
+    assert raw.expect_closed()
+    sock.close()
+
+    # A client that never hangs up is dropped by the drain deadline (5 s), not leaked.
+    sock, raw, _ = connect(port)
+    sock.sendall(b"\x81\x02hi")
+    assert_close_code(raw, 1002)
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        try:
+            sock.sendall(b"x")
+        except OSError:
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("failed connection was never dropped")
+    sock.close()
+
+
+def test_error_under_backpressure(port):
+    # Echoes the client is not reading, then a bad frame: every echo, then Close. 40 MiB is far
+    # more than kernel socket buffers absorb (up to ~13 MiB seen on macOS), so the writer must block.
+    count = 40
+    sock, raw, _ = connect(port)
+    sock.settimeout(20)
+    chunk = b"q" * (1 << 20)
+    frame = encode_frame(0x2, chunk, mask_key=b"\0\0\0\0")
+
+    def writer():
+        for _ in range(count):
+            sock.sendall(frame)
+        sock.sendall(b"\x81\x02hi")
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    time.sleep(0.5)
+    assert thread.is_alive(), "server kept reading despite an unread outbox"
+    for _ in range(count):
+        _, op, _, payload = raw.read_frame()
+        assert op == 0x2 and payload == chunk
+    assert_close_code(raw, 1002)
+    assert raw.expect_closed()
+    thread.join()
+    sock.close()
+
+
 def test_concurrent_clients(port):
     errors = []
 
@@ -396,6 +458,35 @@ def test_concurrent_clients(port):
         t.join(20)
     assert not any(t.is_alive() for t in threads), "worker thread hung"
     assert not errors, errors
+
+
+def test_clean_close_drains_trailing_input(port):
+    # Close plus a large pipelined tail: server must send its Close reply, then close the
+    # write side and drain input so the client sees a clean EOF rather than a TCP reset.
+    sock, raw, _ = connect(port)
+    sock.settimeout(5)
+    sock.sendall(encode_frame(0x8, struct.pack(">H", 1000)) + b"x" * 300_000)
+    fin, op, masked, payload = raw.read_frame()
+    assert fin and op == 0x8 and not masked
+    assert payload[:2] == struct.pack(">H", 1000)
+    assert not raw.buf
+    assert sock.recv(1) == b""
+    sock.close()
+
+
+def test_clean_close_prompt_eof(port):
+    # A quiet peer waiting for our FIN must get EOF promptly, not wait for the drain deadline.
+    sock, raw, _ = connect(port)
+    start = time.monotonic()
+    sock.sendall(encode_frame(0x8, struct.pack(">H", 1000)))
+    fin, op, masked, payload = raw.read_frame()
+    assert fin and op == 0x8 and not masked
+    assert payload[:2] == struct.pack(">H", 1000)
+    assert not raw.buf
+    sock.settimeout(1.0)
+    assert sock.recv(1) == b""
+    assert time.monotonic() - start < 1.0
+    sock.close()
 
 
 def wait_ready(port, proc):
@@ -425,7 +516,11 @@ def main():
             test_protocol_errors_close,
             test_pipelined_many_messages,
             test_paused_reader_backpressure,
+            test_error_close_delivery,
+            test_error_under_backpressure,
             test_concurrent_clients,
+            test_clean_close_drains_trailing_input,
+            test_clean_close_prompt_eof,
         ]
         for test in tests:
             test(port)

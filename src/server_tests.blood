@@ -39,3 +39,206 @@ test "queue_message close returns Full when the out buffer is full" {
     }
     assert conn.can_write()
 }
+
+// ===================== Live socketpair behavior =====================
+
+priv const MASK: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+
+/// Reads whatever the peer end currently has buffered (stops at EOF or would-block).
+priv fn drain_peer(peer: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net } {
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    let more: bool = true
+    while more {
+        let n: u64 = try { std.sys.Net.recv_upto(peer, mut got, 65_536u64)? } catch { _ => 0u64 }
+        more = n > 0u64
+    }
+    got
+}
+
+test "a protocol error keeps replies already queued for earlier valid messages" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        let wire = client_frame(true, .Data(.Text), b"valid", MASK)
+        wire.push_bytes(b"\x81\x02hi") // unmasked client frame
+        let (local, peer) = std.sys.Unix.pair_nonblocking()?
+        let conn = ServerConnection.from_raw(std.os.into_raw(move local), move wire, WebSocketConfig.new())
+        match conn.read_message_deferred() {
+            ReadFlow.Message { message } => assert conn.queue_message(move message) is QueueFlow.Queued,
+            _ => assert false,
+        }
+        assert conn.read_message_deferred() is ReadFlow.Blocked
+        let got = drain_peer(peer)
+        assert got.view_range(0u64, 7u64) == b"\x81\x05valid"
+        assert got.view_range(7u64, 11u64) == b"\x88\x10\x03\xea"
+        // The error surfaces once the peer has seen the Close and hung up.
+        assert conn.needs_drain()
+        assert conn.wants_read()
+        std.sys.Net.close_quiet(move peer)
+        assert conn.read_message_deferred() is ReadFlow.Failed { error: Error.Protocol { error: ProtocolError.UnmaskedFrameFromClient } }
+        conn.close_transport()
+    }
+}
+
+test "a protocol error does not discard a close frame we already queued" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        let (local, peer) = std.sys.Unix.pair_nonblocking()?
+        let conn = ServerConnection.from_raw(std.os.into_raw(move local), std.bytes.Bytes.from_vec(b"\x81\x02hi"), WebSocketConfig.new())
+        assert conn.queue_message(Message.Close(Option.Some(CloseFrame { code: .Normal, reason: "" }))) is QueueFlow.Queued
+        let _ = conn.read_message_deferred()
+        let got = drain_peer(peer)
+        assert got.view_of() == b"\x88\x02\x03\xe8"
+        std.sys.Net.close_quiet(move peer)
+        conn.close_transport()
+    }
+}
+
+test "a protocol error after a partial write still sends whole frames then close" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        let (local, peer) = std.sys.Unix.pair_nonblocking()?
+        let conn = ServerConnection.from_raw(std.os.into_raw(move local), std.bytes.Bytes.from_vec(b"\x81\x02hi"), WebSocketConfig.new())
+        let size: u64 = 4_194_304u64
+        assert conn.write_message(Message.Binary(big_bytes(size))) is WriteFlow.Pending
+        let left: u64 = conn.out_len()
+        assert left > 0u64 && left < size
+        let got: std.bytes.Bytes = std.bytes.Bytes.new()
+        for _ in 0u64..100_000u64 {
+            let _ = conn.read_message_deferred()
+            got.push_bytes(drain_peer(peer).view_of())
+            if conn.out_len() == 0u64 { break }
+        }
+        got.push_bytes(drain_peer(peer).view_of())
+        let frame_end: u64 = size + 10u64
+        assert got.len() == frame_end + 18u64
+        assert got.view_range(frame_end, frame_end + 4u64) == b"\x88\x10\x03\xea"
+        std.sys.Net.close_quiet(move peer)
+        conn.close_transport()
+    }
+}
+
+test "close flushes a full out buffer instead of failing" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        let (local, peer) = std.sys.Unix.pair_nonblocking()?
+        let cfg = WebSocketConfig.new().with_max_write_buffer_size(8u64)
+        let conn = ServerConnection.from_raw(std.os.into_raw(move local), std.bytes.Bytes.new(), cfg)
+        assert conn.queue_message(Message.text("123456")) is QueueFlow.Queued
+        assert conn.close(Option.None) is OutFlow.Drained
+        assert drain_peer(peer).view_of() == b"\x81\x06123456\x88\x00"
+        std.sys.Net.close_quiet(move peer)
+        conn.close_transport()
+    }
+}
+
+test "fatal drain keeps wants_read consistent" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        let (local, peer) = std.sys.Unix.pair_nonblocking()?
+        let conn = ServerConnection.from_raw(std.os.into_raw(move local), std.bytes.Bytes.from_vec(b"\x81\x02hi"), WebSocketConfig.new())
+        let size: u64 = 4_194_304u64
+        assert conn.write_message(Message.Binary(big_bytes(size))) is WriteFlow.Pending
+        assert conn.read_message_deferred() is ReadFlow.Blocked
+        assert conn.needs_drain()
+        assert !conn.can_read()
+        assert conn.wants_write() && !conn.wants_read()
+        let _ = drain_peer(peer)
+        while conn.out_len() > 0u64 {
+            let _ = conn.flush()
+            let _ = drain_peer(peer)
+        }
+        let final_flow = conn.flush()
+        assert final_flow is OutFlow.Drained
+        assert conn.needs_drain()
+        assert conn.wants_read() && !conn.wants_write()
+        // pump_out half-closed once output drained; the peer sees EOF while we linger.
+        let extra: std.bytes.Bytes = std.bytes.Bytes.new()
+        let eof_n: u64 = try { std.sys.Net.recv_upto(peer, mut extra, 1u64)? } catch { _ => 999u64 }
+        assert eof_n == 0u64
+        std.sys.Net.close_quiet(move peer)
+        conn.close_transport()
+    }
+}
+
+test "failed terminal connection reports finished" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        let (local, peer) = std.sys.Unix.pair_nonblocking()?
+        let conn = ServerConnection.from_raw(std.os.into_raw(move local), std.bytes.Bytes.from_vec(b"\x81\x02hi"), WebSocketConfig.new())
+        assert conn.read_message_deferred() is ReadFlow.Blocked
+        let wire = drain_peer(peer)
+        assert wire.len() == 18u64
+        std.sys.Net.close_quiet(move peer)
+        match conn.read_message_deferred() {
+            ReadFlow.Failed { error } => assert error is Error.Protocol { error: ProtocolError.UnmaskedFrameFromClient },
+            _ => assert false,
+        }
+        assert !conn.wants_read()
+        assert !conn.wants_write()
+        assert !conn.needs_drain()
+        assert conn.is_terminated()
+        assert conn.read_message() is ReadFlow.Closed
+        conn.close_transport()
+    }
+}
+
+test "needs_drain implies exactly one readiness" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        let (local, peer) = std.sys.Unix.pair_nonblocking()?
+        let conn = ServerConnection.from_raw(std.os.into_raw(move local), std.bytes.Bytes.from_vec(b"\x81\x02hi"), WebSocketConfig.new())
+        let size: u64 = 4_194_304u64
+        assert conn.write_message(Message.Binary(big_bytes(size))) is WriteFlow.Pending
+        assert conn.read_message_deferred() is ReadFlow.Blocked
+        assert conn.needs_drain() && conn.wants_write() && !conn.wants_read()
+        let _ = drain_peer(peer)
+        while conn.needs_drain() && conn.out_len() > 0u64 {
+            let _ = conn.flush()
+            let _ = drain_peer(peer)
+            if conn.out_len() > 0u64 {
+                assert conn.wants_write() && !conn.wants_read()
+            }
+        }
+        assert conn.flush() is OutFlow.Drained
+        assert conn.needs_drain() && conn.wants_read() && !conn.wants_write()
+        std.sys.Net.close_quiet(move peer)
+        conn.close_transport()
+    }
+}
+
+test "clean close delivers close then drains trailing input and finishes" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        let (local, peer) = std.sys.Unix.pair_nonblocking()?
+        let wire = client_frame(true, .Control(.Close), b"\x03\xe8", MASK)
+        wire.push_bytes(b"trailing input")
+        let conn = ServerConnection.from_raw(std.os.into_raw(move local), move wire, WebSocketConfig.new())
+        match conn.read_message_deferred() {
+            ReadFlow.Message { message } => assert message.is_close(),
+            _ => assert false,
+        }
+        assert conn.needs_drain()
+        assert conn.wants_write() && !conn.wants_read()
+        assert conn.flush() is OutFlow.Drained
+        let got = drain_peer(peer)
+        assert got.view_of() == b"\x88\x02\x03\xe8"
+        // Half-close happened in pump_out, before another read event.
+        let probe: std.bytes.Bytes = std.bytes.Bytes.new()
+        let eof_n: u64 = try { std.sys.Net.recv_upto(peer, mut probe, 1u64)? } catch { _ => 999u64 }
+        assert eof_n == 0u64
+        assert conn.needs_drain()
+        assert conn.wants_read() && !conn.wants_write()
+        assert conn.read_message_deferred() is ReadFlow.Blocked
+        std.sys.Net.close_quiet(move peer)
+        assert conn.read_message_deferred() is ReadFlow.Closed
+        assert !conn.needs_drain()
+        assert !conn.wants_read() && !conn.wants_write()
+        assert conn.is_terminated()
+        assert conn.read_message_deferred() is ReadFlow.Closed
+        conn.close_transport()
+    }
+}
+
+test "a transport failure leaves nothing readable or writable" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        let conn = ServerConnection.from_raw(-1i32, std.bytes.Bytes.new(), WebSocketConfig.new())
+        assert conn.read_message_deferred() is ReadFlow.Failed { .. }
+        assert conn.is_terminated() && !conn.can_read() && !conn.can_write()
+        assert conn.queue_message(Message.text("late")) is QueueFlow.Closed
+        assert conn.write_message(Message.text("late")) is WriteFlow.Closed
+        assert conn.flush() is OutFlow.Ended
+        conn.close_transport()
+    }
+}

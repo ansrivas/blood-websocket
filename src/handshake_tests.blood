@@ -142,10 +142,10 @@ test "malformed and unacceptable subprotocol offers are handled" {
 // ===================== Client handshake helpers =====================
 
 test "generated client request matches the RFC layout" {
-    let req = generate_client_request(RFC_KEY, "example.com", "/chat", ["chat", "superchat"]) ?? return
+    let req = generate_client_request(RFC_KEY, "example.com", "/chat", ["chat", "superchat"])?
     let expected = "GET /chat HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: chat, superchat\r\n\r\n"
     assert req == expected
-    let none = generate_client_request(RFC_KEY, "example.com", "/ws", []) ?? return
+    let none = generate_client_request(RFC_KEY, "example.com", "/ws", [])?
     assert none == "GET /ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
 }
 
@@ -205,8 +205,10 @@ test "client response verification" {
 // ===================== Real pkg/http Request wiring =====================
 
 priv fn request_from_wire(text: str) -> Option<http.Request> {
-    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
-    raw.push_str(text)
+    request_from_bytes(std.bytes.Bytes.from_vec(std.bytes.of_str(text)))
+}
+
+priv fn request_from_bytes(move raw: std.bytes.Bytes) -> Option<http.Request> {
     let last_scan: u64 = 0u64
     let end: u64 = try { http.scan_head(raw.view_of(), mut last_scan)? } catch { _ => return Option.None }
     let head: http.RequestHead = try { http.parse_head(raw.view_of(), end)? } catch { _ => return Option.None }
@@ -262,6 +264,47 @@ test "client request rejects relative and fragment targets" {
         false
     } catch { Error.Protocol { .. } => true, _ => false }
     assert bad_fragment
-    let query_ok: str = generate_client_request(RFC_KEY, "example.com", "?x=1", []) ?? return
+    let query_ok: str = generate_client_request(RFC_KEY, "example.com", "?x=1", [])?
     assert query_ok.starts_with("GET /?x=1 HTTP/1.1")
+}
+
+priv fn accept_with(extra: str) -> AcceptOutcome {
+    let text = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+    text.push(extra)
+    text.push("\r\n")
+    let .Some(req) = request_from_wire(text) else {
+        assert false
+        return rejected(400u16, protocol_error(.HandshakeIncomplete))
+    }
+    accept_request(req, AcceptOptions { supported_protocols: ["chat"] })
+}
+
+test "list headers split over several lines are combined" {
+    assert accept_with("Connection: keep-alive\r\nConnection: Upgrade\r\n") is AcceptOutcome.Accepted { .. }
+    assert accept_with("Connection: Upgrade\r\nUpgrade: h2c\r\n") is AcceptOutcome.Accepted { .. }
+    match accept_with("Connection: Upgrade\r\nSec-WebSocket-Protocol: json\r\nSec-WebSocket-Protocol: chat\r\n") {
+        AcceptOutcome.Accepted { protocol, .. } => assert protocol is Option.Some("chat"),
+        _ => assert false,
+    }
+}
+
+test "a repeated Sec-WebSocket-Key is rejected" {
+    match accept_with("Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n") {
+        AcceptOutcome.Rejected { error, .. } => assert error is Error.Protocol { error: ProtocolError.InvalidSecWebSocketKey },
+        _ => assert false,
+    }
+}
+
+test "obs-text in optional Sec-WebSocket-Protocol is rejected, not ignored" {
+    let text = "GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: chat"
+    let raw = std.bytes.Bytes.from_vec(std.bytes.of_str(text))
+    raw.push_bytes(b"\x80\r\n\r\n")
+    let .Some(req) = request_from_bytes(move raw) else { assert false; return }
+    match accept_request(req, AcceptOptions.new()) {
+        AcceptOutcome.Rejected { status, error, .. } => {
+            assert status == 400u16
+            assert error is Error.Protocol { error: ProtocolError.SecWebSocketSubProtocolError { error: SubProtocolError.InvalidSubProtocol } }
+        },
+        AcceptOutcome.Accepted { .. } => assert false,
+    }
 }

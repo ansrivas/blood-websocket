@@ -714,28 +714,17 @@ test "explicit pong is buffered and survives a later inbound ping" {
 }
 
 
-test "ping after sending close is still answered" {
-    let ws = WebSocket.new(.Server, WebSocketConfig.new())
-    let closed: Result<(), Error> = try { .Ok(ws.close(Option.None, Option.None)?) } catch { e => .Err(e) }
-    match closed { .Ok(()) => (), .Err(_) => assert false }
-    assert !ws.can_write()
-    // Close frame is queued; peer has not sent Close yet and sends a Ping.
-    let ping = client_frame(true, .Control(.Ping), b"late", TEST_MASK)
-    ws.feed(ping.view_of())
-    let m = next_msg(mut ws, Option.None)
-    assert m.is_ping()
-    assert ws.has_pending_reply()
-    assert poll_error(mut ws, Option.None) is Option.None
-    let cc = FrameCodec.new()
-    cc.push_in(ws.out_view())
-    // First frame is our Close, second is the Pong.
-    let first: Option<Frame> = try { cc.next_frame(Option.None, .Client)? } catch { _ => Option.None }
-    let .Some(a) = first else { assert false; return }
-    assert Frame.header(a).opcode is .Control(.Close)
-    let second: Option<Frame> = try { cc.next_frame(Option.None, .Client)? } catch { _ => Option.None }
-    let .Some(b) = second else { assert false; return }
-    assert Frame.header(b).opcode is .Control(.Pong)
-    assert Frame.payload(b) == b"late"
+test "nothing is sent after our close frame, so a crossing ping stays unanswered" {
+    let srv = WebSocket.new(.Server, WebSocketConfig.new())
+    srv.close(Option.None, Option.None)?
+    srv.feed(client_frame(true, .Control(.Ping), b"late", TEST_MASK).view_of())
+    assert next_msg(mut srv, Option.None).is_ping()
+    assert poll_error(mut srv, Option.None) is Option.None
+    // A peer that stops at our Close (this library's client, tungstenite) must see a clean close.
+    let cli = WebSocket.new(.Client, WebSocketConfig.new())
+    cli.feed(srv.out_view())
+    assert next_msg(mut cli, Option.Some(REPLY_MASK)).is_close()
+    assert poll_error(mut cli, Option.Some(REPLY_MASK)) is Option.None
 }
 
 test "client clean EOF waits for pending close reply to drain" {

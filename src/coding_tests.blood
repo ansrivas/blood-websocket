@@ -47,15 +47,31 @@ test "forbidden close codes are rejected by is_allowed" {
 
 test "named close codes round-trip to their wire values" {
     assert CloseCode.to_u16(.Normal) == 1000u16
+    assert CloseCode.from_u16(1000u16) is CloseCode.Normal
     assert CloseCode.to_u16(.Away) == 1001u16
+    assert CloseCode.from_u16(1001u16) is CloseCode.Away
     assert CloseCode.to_u16(.Protocol) == 1002u16
+    assert CloseCode.from_u16(1002u16) is CloseCode.Protocol
     assert CloseCode.to_u16(.Unsupported) == 1003u16
+    assert CloseCode.from_u16(1003u16) is CloseCode.Unsupported
+    assert CloseCode.to_u16(.Status) == 1005u16
+    assert CloseCode.from_u16(1005u16) is CloseCode.Status
+    assert CloseCode.to_u16(.Abnormal) == 1006u16
+    assert CloseCode.from_u16(1006u16) is CloseCode.Abnormal
     assert CloseCode.to_u16(.Invalid) == 1007u16
+    assert CloseCode.from_u16(1007u16) is CloseCode.Invalid
     assert CloseCode.to_u16(.Policy) == 1008u16
-    assert CloseCode.to_u16(.Size) == 1009u16
-    assert CloseCode.to_u16(.Extension) == 1010u16
-    assert CloseCode.to_u16(.Error) == 1011u16
-    assert CloseCode.to_u16(.Restart) == 1012u16
-    assert CloseCode.to_u16(.Again) == 1013u16
     assert CloseCode.from_u16(1008u16) is CloseCode.Policy
+    assert CloseCode.to_u16(.Size) == 1009u16
+    assert CloseCode.from_u16(1009u16) is CloseCode.Size
+    assert CloseCode.to_u16(.Extension) == 1010u16
+    assert CloseCode.from_u16(1010u16) is CloseCode.Extension
+    assert CloseCode.to_u16(.Error) == 1011u16
+    assert CloseCode.from_u16(1011u16) is CloseCode.Error
+    assert CloseCode.to_u16(.Restart) == 1012u16
+    assert CloseCode.from_u16(1012u16) is CloseCode.Restart
+    assert CloseCode.to_u16(.Again) == 1013u16
+    assert CloseCode.from_u16(1013u16) is CloseCode.Again
+    assert CloseCode.to_u16(.Tls) == 1015u16
+    assert CloseCode.from_u16(1015u16) is CloseCode.Tls
 }

@@ -46,6 +46,21 @@ fn sample_payload(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i & 0xff) as u8).collect()
 }
 
+/// Config whose read buffer just fits one frame. tungstenite zero-fills up to `read_buffer_size`
+/// (128 KiB by default) before every read, which would swamp the protocol cost measured here.
+fn config(max_frame: usize) -> WebSocketConfig {
+    let mut config = WebSocketConfig::default();
+    config.read_buffer_size = max_frame + 16;
+    config
+}
+
+/// Moves the bytes `from` wrote into `to`'s input, reusing both allocations.
+fn deliver(from: &mut MemStream, to: &mut MemStream) {
+    to.data.clear();
+    to.pos = 0;
+    mem::swap(&mut to.data, &mut from.out);
+}
+
 fn header(mask: Option<[u8; 4]>) -> FrameHeader {
     FrameHeader {
         is_final: true,
@@ -118,7 +133,7 @@ fn decode_loop(masked: bool) -> impl FnMut() -> u64 {
     let wire = wire;
     let role = if masked { Role::Server } else { Role::Client };
     let stream = MemStream { data: wire.clone(), pos: 0, out: Vec::new() };
-    let mut ws = WebSocket::from_raw_socket(stream, role, Some(WebSocketConfig::default()));
+    let mut ws = WebSocket::from_raw_socket(stream, role, Some(config(PAYLOAD_BYTES)));
     move || {
         ws.get_mut().pos = 0;
         match ws.read() {
@@ -152,7 +167,7 @@ fn fragmented_text_loop() -> impl FnMut() -> u64 {
     }
     let wire = wire;
     let stream = MemStream { data: wire, pos: 0, out: Vec::new() };
-    let mut ws = WebSocket::from_raw_socket(stream, Role::Server, Some(WebSocketConfig::default()));
+    let mut ws = WebSocket::from_raw_socket(stream, Role::Server, Some(config(4096 + 16 * 16)));
     move || {
         ws.get_mut().pos = 0;
         match ws.read() {
@@ -188,7 +203,7 @@ impl ProtocolEcho {
     fn new(size: usize) -> Self {
         // Both endpoints are servers reading unmasked frames (accept_unmasked_frames), so
         // neither side pays client masking/RNG cost; this mirrors the Blood benchmark.
-        let mut config = WebSocketConfig::default();
+        let mut config = config(size);
         config.accept_unmasked_frames = true;
         ProtocolEcho {
             left: WebSocket::from_raw_socket(
@@ -211,15 +226,11 @@ impl ProtocolEcho {
             .write(Message::Binary(Bytes::from(data)))
             .expect("left write");
         self.left.flush().expect("left flush");
-        let wire = mem::take(&mut self.left.get_mut().out);
-        self.right.get_mut().data = wire;
-        self.right.get_mut().pos = 0;
+        deliver(self.left.get_mut(), self.right.get_mut());
         let msg = self.right.read().expect("right read");
         self.right.write(msg).expect("right write");
         self.right.flush().expect("right flush");
-        let back = mem::take(&mut self.right.get_mut().out);
-        self.left.get_mut().data = back;
-        self.left.get_mut().pos = 0;
+        deliver(self.right.get_mut(), self.left.get_mut());
         match self.left.read().expect("left read") {
             Message::Binary(b) => black_box(b.len() as u64),
             _ => 1,
@@ -235,7 +246,7 @@ struct TextEcho {
 
 impl TextEcho {
     fn new(size: usize) -> Self {
-        let mut config = WebSocketConfig::default();
+        let mut config = config(size);
         config.accept_unmasked_frames = true;
         TextEcho {
             left: WebSocket::from_raw_socket(MemStream::default(), Role::Server, Some(config)),
@@ -250,15 +261,11 @@ impl TextEcho {
             .write(Message::Text(text.into()))
             .expect("left write");
         self.left.flush().expect("left flush");
-        let wire = mem::take(&mut self.left.get_mut().out);
-        self.right.get_mut().data = wire;
-        self.right.get_mut().pos = 0;
+        deliver(self.left.get_mut(), self.right.get_mut());
         let msg = self.right.read().expect("right read");
         self.right.write(msg).expect("right write");
         self.right.flush().expect("right flush");
-        let back = mem::take(&mut self.right.get_mut().out);
-        self.left.get_mut().data = back;
-        self.left.get_mut().pos = 0;
+        deliver(self.right.get_mut(), self.left.get_mut());
         match self.left.read().expect("left read") {
             Message::Text(t) => black_box(t.len() as u64),
             _ => 1,

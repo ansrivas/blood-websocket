@@ -62,10 +62,12 @@ priv enum RecvStep {
 pub struct ServerConnection {
     priv fd: i32,
     priv ws: WebSocket,
-    /// True when a prior write left part of a frame in the out buffer (possible mid-frame).
-    priv partial_out: bool,
-    /// A fatal protocol error whose best-effort Close frame is still draining.
+    /// True once the failure Close was sent and only the peer's hangup is awaited.
+    priv lingering: bool,
+    /// A fatal error held back until its Close frame is delivered (see [[finish_ending]]).
     priv pending_failure: Option<Error>,
+    /// True once Closed/Failed was reported to the caller.
+    priv finished: bool,
 }
 
 /// Wraps a detached `pkg/http` connection (raw fd + trailing bytes) as a server WebSocket.
@@ -79,8 +81,9 @@ pub fn ServerConnection.from_raw(fd: i32, move buffered: std.bytes.Bytes, config
     ServerConnection {
         fd,
         ws: WebSocket.from_partially_read(move buffered, .Server, config),
-        partial_out: false,
+        lingering: false,
         pending_failure: Option.None,
+        finished: false,
     }
 }
 
@@ -94,33 +97,43 @@ pub fn ServerConnection.out_len(c: ServerConnection) -> u64 { c.ws.out_len() }
 pub fn ServerConnection.buffered_len(c: ServerConnection) -> u64 { c.ws.in_len() }
 
 /// Whether the connection can still deliver messages.
-pub fn ServerConnection.can_read(c: ServerConnection) -> bool { c.ws.can_read() }
+pub fn ServerConnection.can_read(c: ServerConnection) -> bool {
+    !c.finished && c.pending_failure is Option.None && c.ws.can_read()
+}
 
 /// Whether the connection can still accept outgoing messages.
-pub fn ServerConnection.can_write(c: ServerConnection) -> bool { c.ws.can_write() }
+pub fn ServerConnection.can_write(c: ServerConnection) -> bool { !c.finished && c.ws.can_write() }
 
 /// Whether the connection reached its terminal state.
-pub fn ServerConnection.is_terminated(c: ServerConnection) -> bool { c.ws.is_terminated() }
+pub fn ServerConnection.is_terminated(c: ServerConnection) -> bool { c.finished }
 
 /// Whether an automatic Pong/Close reply is still waiting for out-buffer room.
 pub fn ServerConnection.has_pending_reply(c: ServerConnection) -> bool { c.ws.has_pending_reply() }
 
-/// Whether this connection is only draining queued output (peer close reply/ack or a fatal
-/// error Close frame) and should be dropped if it cannot finish within a drain deadline.
-pub fn ServerConnection.needs_drain(c: ServerConnection) -> bool {
-    c.pending_failure is Option.Some(_)
-        || (!c.ws.can_read() && (c.ws.out_len() > 0u64 || c.ws.has_pending_reply()))
+/// A fatal error is pending, or the peer sent Close so no more messages are readable.
+priv fn ServerConnection.ending(c: ServerConnection) -> bool {
+    !c.can_read()
 }
 
-/// Whether an event-loop driver should watch for readable readiness or call [[read_message]]:
-/// still reading, not draining a close, and below the outbox backpressure high-water mark.
+/// Whether this connection is only finishing up (draining a close reply, or delivering a fatal
+/// error's Close frame and awaiting the peer's hangup). Drop it after a deadline of your choice.
+pub fn ServerConnection.needs_drain(c: ServerConnection) -> bool {
+    !c.finished && ServerConnection.ending(c)
+}
+
+/// Whether an event-loop driver should watch for readable readiness or call [[read_message]].
+/// While ending, reads wait until all output is drained; otherwise backpressure pauses reads.
 pub fn ServerConnection.wants_read(c: ServerConnection) -> bool {
-    c.ws.can_read() && !ServerConnection.needs_drain(c) && c.ws.out_len() < OUTBOX_HIGH_WATER
+    if c.finished { return false }
+    if ServerConnection.ending(c) {
+        return c.ws.out_len() == 0u64 && !c.ws.has_pending_reply()
+    }
+    c.ws.can_read() && c.ws.out_len() < OUTBOX_HIGH_WATER
 }
 
 /// Whether an event-loop driver should watch for writable readiness to flush queued output.
 pub fn ServerConnection.wants_write(c: ServerConnection) -> bool {
-    c.ws.out_len() > 0u64 || c.ws.has_pending_reply()
+    !c.finished && (c.ws.out_len() > 0u64 || c.ws.has_pending_reply())
 }
 
 /// One non-blocking recv directly into the protocol codec's input buffer (no scratch copy).
@@ -134,7 +147,7 @@ priv fn ServerConnection.recv_step(mut c: ServerConnection, max: u64) -> RecvSte
     let _ = std.os.into_raw(move f)
     match r {
         .Err(error) => {
-            if error.kind is .WouldBlock { RecvStep.Blocked } else { RecvStep.Failed { error } }
+            if error.kind is .WouldBlock || error.is_interrupted() { RecvStep.Blocked } else { RecvStep.Failed { error } }
         },
         .Ok(n) => {
             if n == 0u64 { RecvStep.Ended }
@@ -147,6 +160,7 @@ priv fn ServerConnection.recv_step(mut c: ServerConnection, max: u64) -> RecvSte
 /// out buffer drains. Re-enqueues a pending Pong/Close reply after draining so a reply that did
 /// not fit earlier is never stranded behind an empty buffer.
 pub fn ServerConnection.pump_out(mut c: ServerConnection) -> OutFlow needs { std.sys.Net } {
+    if c.finished { return OutFlow.Ended }
     while true {
         let enqueue_err: Option<Error> = try {
             c.ws.flush_replies(Option.None)?
@@ -161,10 +175,15 @@ pub fn ServerConnection.pump_out(mut c: ServerConnection) -> OutFlow needs { std
             if c.ws.has_pending_reply() {
                 return OutFlow.Failed { error: Error.WriteBufferFull }
             }
+            if ServerConnection.ending(c) && !c.lingering {
+                c.lingering = true
+                let f = std.os.from_raw(c.fd)
+                std.sys.Net.shutdown_write(f) ?? ()
+                let _ = std.os.into_raw(move f)
+            }
             return OutFlow.Drained
         }
         while c.ws.out_len() > 0u64 {
-            let before: u64 = c.ws.out_len()
             let tx: std.bytes.Bytes = c.ws.codec.out_buffer
             let f = std.os.from_raw(c.fd)
             let r: Result<u64, std.sys.IoError> = try {
@@ -175,12 +194,11 @@ pub fn ServerConnection.pump_out(mut c: ServerConnection) -> OutFlow needs { std
             let _ = std.os.into_raw(move f)
             match r {
                 .Err(error) => {
-                    if error.kind is .WouldBlock { return OutFlow.Pending }
+                    if error.kind is .WouldBlock || error.is_interrupted() { return OutFlow.Pending }
                     return OutFlow.Failed { error: Error.Io { kind: error.kind } }
                 },
                 .Ok(n) => {
                     if n == 0u64 { return OutFlow.Ended }
-                    c.partial_out = n < before
                     c.ws.consume_out(n)
                 },
             }
@@ -201,66 +219,60 @@ priv fn close_code_for_error(error: Error) -> u16 {
     }
 }
 
-priv fn ServerConnection.take_failure(mut c: ServerConnection) -> Error {
-    let got: Option<Error> = std.mem.take(mut c.pending_failure)
-    match got {
-        .Some(error) => error,
-        .None => Error.ConnectionClosed,
+/// Marks the connection terminal and picks what to report: a held-back failure wins over `end`.
+priv fn ServerConnection.finish(mut c: ServerConnection, move end: ReadFlow) -> ReadFlow {
+    c.finished = true
+    match std.mem.take(mut c.pending_failure) {
+        .Some(error) => ReadFlow.Failed { error },
+        .None => end,
     }
 }
 
-/// Queues a best-effort Close frame for a fatal protocol error, then drains it before reporting
-/// `.Failed`; returns `.Blocked` while a partial write must wait for poll writability.
+/// Queues a Close frame for a fatal error behind any output already accepted, then drains it.
+/// `.Failed` is reported by [[finish_ending]] once the peer hangs up.
 priv fn ServerConnection.fail_with_close(mut c: ServerConnection, move error: Error) -> ReadFlow needs { std.sys.Net } {
-    let code: u16 = close_code_for_error(error)
-    // If a previous write stopped mid-frame, appending a Close would corrupt framing: drop
-    // rather than send a malformed stream (RFC 6455 allows omitting the Close frame).
-    if c.partial_out { return ReadFlow.Failed { error } }
-    // Otherwise every queued frame is still whole and unsent; abandon application output and
-    // pending replies so the failure Close can be queued even if the out buffer was full.
-    c.ws.codec.clear_out()
-    c.ws.additional_send = Option.None
-    let queued: Result<(), Error> = try {
-        .Ok(c.ws.close(Option.Some(CloseFrame { code: CloseCode.from_u16(code), reason: "protocol error" }), Option.None)?)
-    } catch {
-        e => .Err(e),
+    // Skipped when we already sent Close or the transport hit EOF: there is nobody to tell.
+    if c.ws.can_write() {
+        abort_with_close(mut c.ws, CloseFrame { code: CloseCode.from_u16(close_code_for_error(error)), reason: "protocol error" })
     }
-    match queued {
-        .Ok(()) | .Err(_) => (),
-    }
+    c.pending_failure = Option.Some(move error)
+    c.finish_ending()
+}
+
+/// Shared end game for fatal errors and clean closes: drain output (pump_out half-closes once
+/// drained), then discard input until EOF or a transport error. Closing with unread input makes
+/// TCP send RST, which can destroy the Close frame before the peer reads it (RFC 6455 §7.1.1).
+/// Drivers bound the wait via [[needs_drain]].
+priv fn ServerConnection.finish_ending(mut c: ServerConnection) -> ReadFlow needs { std.sys.Net } {
     match c.pump_out() {
-        OutFlow.Pending | OutFlow.Drained => {
-            if c.ws.out_len() > 0u64 || c.ws.has_pending_reply() {
-                c.pending_failure = Option.Some(move error)
-                return ReadFlow.Blocked
-            }
-            ReadFlow.Failed { error }
-        },
-        OutFlow.Failed { .. } | OutFlow.Ended => ReadFlow.Failed { error },
+        OutFlow.Pending => return ReadFlow.Blocked,
+        OutFlow.Drained => (),
+        OutFlow.Ended => return c.finish(ReadFlow.Closed),
+        OutFlow.Failed { error } => return c.finish(ReadFlow.Failed { error }),
     }
+    for _ in 0u64..READ_SPIN_LIMIT {
+        c.ws.codec.clear_in()
+        match c.recv_step(READ_CHUNK_BYTES) {
+            .Moved { .. } => (),
+            .Blocked => return ReadFlow.Blocked,
+            .Ended | .Failed { .. } => return c.finish(ReadFlow.Closed),
+        }
+    }
+    c.ws.codec.clear_in()
+    ReadFlow.Blocked
 }
 
 /// Shared read engine. `pump_first` sends queued output before reading; deferred callers pump
 /// once per echo batch themselves but still pump on close/failure drain paths.
 priv fn ServerConnection.read_message_impl(mut c: ServerConnection, pump_first: bool) -> ReadFlow needs { std.sys.Net } {
-    if c.pending_failure is Option.Some(_) {
-        match c.pump_out() {
-            OutFlow.Pending => return ReadFlow.Blocked,
-            OutFlow.Drained => {
-                if c.ws.out_len() > 0u64 || c.ws.has_pending_reply() {
-                    return ReadFlow.Blocked
-                }
-                return ReadFlow.Failed { error: c.take_failure() }
-            },
-            OutFlow.Failed { .. } | OutFlow.Ended => return ReadFlow.Failed { error: c.take_failure() },
-        }
-    }
+    if c.finished { return ReadFlow.Closed }
+    if ServerConnection.ending(c) { return c.finish_ending() }
     let recvs: u64 = 0u64
     loop {
         if pump_first {
             match c.pump_out() {
-                OutFlow.Failed { error } => return ReadFlow.Failed { error },
-                OutFlow.Ended => return ReadFlow.Closed,
+                OutFlow.Failed { error } => return c.finish(ReadFlow.Failed { error }),
+                OutFlow.Ended => return c.finish(ReadFlow.Closed),
                 OutFlow.Drained | OutFlow.Pending => (),
             }
         }
@@ -273,27 +285,13 @@ priv fn ServerConnection.read_message_impl(mut c: ServerConnection, pump_first: 
             .Ok(.Some(message)) => return ReadFlow.Message { message },
             .Err(error) => {
                 if error is Error.ConnectionClosed || error is Error.AlreadyClosed {
-                    // Do not report a clean close until the Close reply/ack has fully left
-                    // the out buffer (a partial write must not be truncated by dropping the fd).
-                    if c.ws.out_len() > 0u64 || c.ws.has_pending_reply() {
-                        match c.pump_out() {
-                            OutFlow.Failed { error } => return ReadFlow.Failed { error },
-                            OutFlow.Ended => return ReadFlow.Closed,
-                            OutFlow.Drained | OutFlow.Pending => (),
-                        }
-                        if c.ws.out_len() > 0u64 || c.ws.has_pending_reply() {
-                            return ReadFlow.Blocked
-                        }
-                    }
-                    return ReadFlow.Closed
+                    return c.finish_ending()
                 }
                 return c.fail_with_close(move error)
             },
             .Ok(.None) => (),
         }
-        if !c.ws.can_read() && (c.ws.out_len() > 0u64 || c.ws.has_pending_reply()) {
-            return ReadFlow.Blocked
-        }
+        if !c.ws.can_read() { return c.finish_ending() }
         if c.ws.out_len() >= OUTBOX_HIGH_WATER {
             return ReadFlow.Blocked
         }
@@ -306,7 +304,7 @@ priv fn ServerConnection.read_message_impl(mut c: ServerConnection, pump_first: 
             .Moved { .. } => recvs += 1u64,
             .Blocked => return ReadFlow.Blocked,
             .Ended => c.ws.feed_eof(),
-            .Failed { error } => return ReadFlow.Failed { error: Error.Io { kind: error.kind } },
+            .Failed { error } => return c.finish(ReadFlow.Failed { error: Error.Io { kind: error.kind } }),
         }
     }
 }
@@ -328,7 +326,7 @@ pub fn ServerConnection.read_message_deferred(mut c: ServerConnection) -> ReadFl
 pub fn ServerConnection.queue_message(mut c: ServerConnection, move msg: Message) -> QueueFlow {
     // Closing/closed connections cannot accept new application messages even if their Close
     // reply is still waiting for out-buffer room.
-    if !c.ws.can_write() { return QueueFlow.Closed }
+    if !c.can_write() { return QueueFlow.Closed }
     // Preserve control-frame ordering: move any pending Pong/Close reply into the out buffer
     // before appending application data so a reply never trails data queued in the same batch.
     let reply_err: Option<Error> = try {
@@ -380,6 +378,12 @@ pub fn ServerConnection.write_message(mut c: ServerConnection, move msg: Message
 
 /// Queues a Close frame (if still active) and flushes it as far as the socket allows.
 pub fn ServerConnection.close(mut c: ServerConnection, code: Option<CloseFrame>) -> OutFlow needs { std.sys.Net } {
+    // Make room first so a full out buffer on a writable socket cannot refuse the Close.
+    match c.pump_out() {
+        OutFlow.Failed { error } => return OutFlow.Failed { error },
+        OutFlow.Ended => return OutFlow.Ended,
+        OutFlow.Drained | OutFlow.Pending => (),
+    }
     let closed: Result<(), Error> = try {
         .Ok(c.ws.close(code, Option.None)?)
     } catch {

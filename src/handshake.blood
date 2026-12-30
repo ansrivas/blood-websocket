@@ -47,10 +47,12 @@ priv fn eq_ci(a: str, b: str) -> bool {
     true
 }
 
-/// Whether `value` contains `Upgrade` as one comma-separated token (optional SP/HTAB around
-/// tokens; ASCII case-insensitive, RFC 9110 §5.6.1). Internal whitespace inside a token is
+/// Whether `value` contains `Upgrade` as one comma-separated token (see [[has_token]]).
+pub fn has_upgrade_token(value: str) -> bool { has_token(value, "Upgrade") }
+
+/// Whether `value` contains `want` as one comma-separated token (optional SP/HTAB around tokens; ASCII case-insensitive, RFC 9110 §5.6.1). Internal whitespace inside a token is
 /// rejected rather than treated as a separator.
-pub fn has_upgrade_token(value: str) -> bool {
+priv fn has_token(value: str, want: str) -> bool {
     let bytes: [u8] = value
     let start: u64 = 0u64
     let i: u64 = 0u64
@@ -59,7 +61,7 @@ pub fn has_upgrade_token(value: str) -> bool {
         if comma {
             let lo: u64 = trim_left_ows(bytes, start, i)
             let hi: u64 = trim_right_ows(bytes, lo, i)
-            if hi - lo == 7u64 && eq_ci_bytes(bytes[lo..hi], "Upgrade") { return true }
+            if eq_ci_bytes(bytes[lo..hi], want) { return true }
             start = i + 1u64
         }
         i += 1u64
@@ -241,7 +243,7 @@ pub fn accept_fields(
     let .Some(upg) = upgrade else {
         return rejected(400u16, move protocol_error(.MissingUpgradeWebSocketHeader))
     }
-    if !eq_ci(upg, "websocket") {
+    if !has_token(upg, "websocket") {
         return rejected(400u16, move protocol_error(.MissingUpgradeWebSocketHeader))
     }
     let .Some(ver) = version else {
@@ -293,17 +295,41 @@ pub fn accept_fields(
     }
 }
 
+/// Every value of header `name` joined with `, ` (RFC 9110 §5.3), or `None` when absent. List
+/// headers may span several lines; a repeated singleton such as `Sec-WebSocket-Key` becomes a
+/// list that then fails its own validation (RFC 6455 §11.3.1).
+priv fn combined_header(req: http.Request, name: str) -> Option<str> {
+    let rx: [u8] = req.rx.view_of()
+    let at: u64 = req.head.headers.off.to_u64()
+    let end: u64 = at + req.head.headers.len.to_u64()
+    if end > rx.len { return Option.None }
+    let out: str = ""
+    let found: bool = false
+    while at < end {
+        let rest = std.bytes.Span { off: at.to_u32(), len: (end - at).to_u32() }
+        let span: std.bytes.Span = try { http.header_in(rx, rest, name)? } catch { std.NotFound { .. } => break }
+        let from: u64 = span.off.to_u64()
+        let to: u64 = from + span.len.to_u64()
+        let value: str = try { http.text(rx, from, to)? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(rx[from..to]) }
+        if found { out.push(", ") }
+        out.push(value)
+        found = true
+        at = http.line_end_of(rx, to, end) + 2u64
+    }
+    if found { Option.Some(out) } else { Option.None }
+}
+
 /// Validates a routed `pkg/http` request as a WebSocket upgrade and builds the `101` head.
 pub fn accept_request(req: http.Request, options: AcceptOptions) -> AcceptOutcome {
     let head_info: http.RequestHead = http.Request.head(req)
     accept_fields(
         http.Request.method(req),
         head_info.minor,
-        http.Request.header(req, "Connection"),
-        http.Request.header(req, "Upgrade"),
-        http.Request.header(req, "Sec-WebSocket-Version"),
-        http.Request.header(req, "Sec-WebSocket-Key"),
-        http.Request.header(req, "Sec-WebSocket-Protocol"),
+        combined_header(req, "Connection"),
+        combined_header(req, "Upgrade"),
+        combined_header(req, "Sec-WebSocket-Version"),
+        combined_header(req, "Sec-WebSocket-Key"),
+        combined_header(req, "Sec-WebSocket-Protocol"),
         options,
     )
 }
