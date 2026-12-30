@@ -351,22 +351,29 @@ priv fn collect_handshake_headers(req: http.Request) -> HandshakeHeaders {
         if line_end >= end { break }
         let colon: u64 = http.token_end(rx, at, line_end)
         if colon > at && colon < line_end && rx[colon] == 58u8 {
-            let value: str = header_value_text(rx, colon + 1u64, line_end)
-            if std.bytes.eq_ignore_ascii_case(rx, at, colon, "Connection") {
-                let previous: Option<str> = std.mem.take(mut out.connection)
-                out.connection = append_header_value(move previous, move value)
-            } else if std.bytes.eq_ignore_ascii_case(rx, at, colon, "Upgrade") {
-                let previous: Option<str> = std.mem.take(mut out.upgrade)
-                out.upgrade = append_header_value(move previous, move value)
-            } else if std.bytes.eq_ignore_ascii_case(rx, at, colon, "Sec-WebSocket-Version") {
-                let previous: Option<str> = std.mem.take(mut out.version)
-                out.version = append_header_value(move previous, move value)
-            } else if std.bytes.eq_ignore_ascii_case(rx, at, colon, "Sec-WebSocket-Key") {
-                let previous: Option<str> = std.mem.take(mut out.key)
-                out.key = append_header_value(move previous, move value)
-            } else if std.bytes.eq_ignore_ascii_case(rx, at, colon, "Sec-WebSocket-Protocol") {
-                let previous: Option<str> = std.mem.take(mut out.protocol)
-                out.protocol = append_header_value(move previous, move value)
+            let is_connection: bool = std.bytes.eq_ignore_ascii_case(rx, at, colon, "Connection")
+            let is_upgrade: bool = std.bytes.eq_ignore_ascii_case(rx, at, colon, "Upgrade")
+            let is_version: bool = std.bytes.eq_ignore_ascii_case(rx, at, colon, "Sec-WebSocket-Version")
+            let is_key: bool = std.bytes.eq_ignore_ascii_case(rx, at, colon, "Sec-WebSocket-Key")
+            let is_protocol: bool = std.bytes.eq_ignore_ascii_case(rx, at, colon, "Sec-WebSocket-Protocol")
+            if is_connection || is_upgrade || is_version || is_key || is_protocol {
+                let value: str = header_value_text(rx, colon + 1u64, line_end)
+                if is_connection {
+                    let previous: Option<str> = std.mem.take(mut out.connection)
+                    out.connection = append_header_value(move previous, move value)
+                } else if is_upgrade {
+                    let previous: Option<str> = std.mem.take(mut out.upgrade)
+                    out.upgrade = append_header_value(move previous, move value)
+                } else if is_version {
+                    let previous: Option<str> = std.mem.take(mut out.version)
+                    out.version = append_header_value(move previous, move value)
+                } else if is_key {
+                    let previous: Option<str> = std.mem.take(mut out.key)
+                    out.key = append_header_value(move previous, move value)
+                } else {
+                    let previous: Option<str> = std.mem.take(mut out.protocol)
+                    out.protocol = append_header_value(move previous, move value)
+                }
             }
         }
         at = line_end + 2u64

@@ -13,6 +13,49 @@ priv fn sample_payload() -> std.bytes.Bytes {
     b
 }
 
+/// Checksum shared with the Rust benches: payload length plus first byte, so a wrong-sized or
+/// empty echo changes the value rather than counting as work.
+priv fn message_checksum(move m: blood_websocket.Message) -> u64 {
+    let len: u64 = m.len()
+    let first: u64 = match move m {
+        blood_websocket.Message.Binary(data) => if data.len() > 0u64 { data[0].to_u64() } else { 0u64 },
+        blood_websocket.Message.Text(s) => if s.len > 0u64 { s.byte(0u64).to_u64() } else { 0u64 },
+        _ => 0u64,
+    }
+    len.wrapping_add(first)
+}
+
+/// Polls a message, trapping instead of silently treating a benchmark error as no-message.
+priv fn bench_poll(mut ws: blood_websocket.WebSocket) -> Option<blood_websocket.Message> {
+    try {
+        blood_websocket.WebSocket.poll_message(mut ws, Option.None)?
+    } catch {
+        _ => { assert false; Option.None }
+    }
+}
+
+/// Queues a benchmark message, trapping on any error or unexpected full buffer.
+priv fn bench_queue(mut ws: blood_websocket.WebSocket, move msg: blood_websocket.Message) {
+    let outcome: blood_websocket.QueueOutcome = try {
+        ws.queue(move msg, Option.None)?
+    } catch {
+        _ => { assert false; blood_websocket.QueueOutcome.Queued }
+    }
+    match outcome {
+        .Queued => (),
+        .WriteBufferFull { .. } => assert false,
+    }
+}
+
+/// Converts the benchmark template to text, trapping if the fixed template is not UTF-8.
+priv fn bench_text(template: Vec<u8>) -> str {
+    try {
+        std.bytes.to_str(template.view_of())?
+    } catch {
+        _ => { assert false; "" }
+    }
+}
+
 priv fn header_unmasked() -> blood_websocket.FrameHeader {
     blood_websocket.FrameHeader {
         is_final: true,
@@ -89,16 +132,9 @@ pub fn bench_decode_unmasked_32k(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0u64
     while b.step() {
         ws.feed(wire.view_of())
-        let maybe: Option<blood_websocket.Message> = blood_websocket.WebSocket.poll_message(mut ws, Option.None) ?? Option.None
+        let maybe: Option<blood_websocket.Message> = bench_poll(mut ws)
         match move maybe {
-            .Some(msg) => {
-                let len: u64 = msg.len()
-                let first: u8 = match move msg {
-                    blood_websocket.Message.Binary(data) => if data.len() > 0u64 { data[0] } else { 0u8 },
-                    _ => 0u8,
-                }
-                acc = acc.wrapping_add(len).wrapping_add(first.to_u64())
-            },
+            .Some(msg) => acc = acc.wrapping_add(message_checksum(move msg)),
             .None => acc = acc.wrapping_add(1u64),
         }
     }
@@ -115,16 +151,9 @@ pub fn bench_decode_masked_32k(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0u64
     while b.step() {
         ws.feed(wire.view_of())
-        let maybe: Option<blood_websocket.Message> = blood_websocket.WebSocket.poll_message(mut ws, Option.None) ?? Option.None
+        let maybe: Option<blood_websocket.Message> = bench_poll(mut ws)
         match move maybe {
-            .Some(msg) => {
-                let len: u64 = msg.len()
-                let first: u8 = match move msg {
-                    blood_websocket.Message.Binary(data) => if data.len() > 0u64 { data[0] } else { 0u8 },
-                    _ => 0u8,
-                }
-                acc = acc.wrapping_add(len).wrapping_add(first.to_u64())
-            },
+            .Some(msg) => acc = acc.wrapping_add(message_checksum(move msg)),
             .None => acc = acc.wrapping_add(1u64),
         }
     }
@@ -177,19 +206,19 @@ pub fn bench_protocol_binary_echo_8k(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0u64
     while b.step() {
         let outbound: Vec<u8> = template.clone()
-        left.queue(blood_websocket.Message.Binary(move outbound), Option.None) ?? blood_websocket.QueueOutcome.Queued
+        bench_queue(mut left, blood_websocket.Message.Binary(move outbound))
         right.feed(left.out_view())
         left.consume_out(left.out_len())
-        let msg: Option<blood_websocket.Message> = right.poll_message(Option.None) ?? Option.None
+        let msg: Option<blood_websocket.Message> = bench_poll(mut right)
         match msg {
-            .Some(m) => { right.queue(m, Option.None) ?? blood_websocket.QueueOutcome.Queued },
+            .Some(m) => { bench_queue(mut right, m) },
             .None => (),
         }
         left.feed(right.out_view())
         right.consume_out(right.out_len())
-        let back: Option<blood_websocket.Message> = left.poll_message(Option.None) ?? Option.None
+        let back: Option<blood_websocket.Message> = bench_poll(mut left)
         match back {
-            .Some(m) => acc = acc.wrapping_add(m.len()),
+            .Some(m) => acc = acc.wrapping_add(message_checksum(move m)),
             .None => acc = acc.wrapping_add(1u64),
         }
     }
@@ -213,9 +242,9 @@ pub fn bench_fragmented_text_4k(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0u64
     while b.step() {
         server.feed(wire.view_of())
-        let msg: Option<blood_websocket.Message> = server.poll_message(Option.None) ?? Option.None
+        let msg: Option<blood_websocket.Message> = bench_poll(mut server)
         match msg {
-            .Some(m) => acc = acc.wrapping_add(m.len()),
+            .Some(m) => acc = acc.wrapping_add(message_checksum(move m)),
             .None => acc = acc.wrapping_add(1u64),
         }
     }
@@ -257,19 +286,19 @@ pub fn bench_protocol_binary_echo_64b(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0u64
     while b.step() {
         let outbound: Vec<u8> = template.clone()
-        left.queue(blood_websocket.Message.Binary(move outbound), Option.None) ?? blood_websocket.QueueOutcome.Queued
+        bench_queue(mut left, blood_websocket.Message.Binary(move outbound))
         right.feed(left.out_view())
         left.consume_out(left.out_len())
-        let msg: Option<blood_websocket.Message> = right.poll_message(Option.None) ?? Option.None
+        let msg: Option<blood_websocket.Message> = bench_poll(mut right)
         match msg {
-            .Some(m) => { right.queue(m, Option.None) ?? blood_websocket.QueueOutcome.Queued },
+            .Some(m) => { bench_queue(mut right, m) },
             .None => (),
         }
         left.feed(right.out_view())
         right.consume_out(right.out_len())
-        let back: Option<blood_websocket.Message> = left.poll_message(Option.None) ?? Option.None
+        let back: Option<blood_websocket.Message> = bench_poll(mut left)
         match back {
-            .Some(m) => acc = acc.wrapping_add(m.len()),
+            .Some(m) => acc = acc.wrapping_add(message_checksum(move m)),
             .None => acc = acc.wrapping_add(1u64),
         }
     }
@@ -293,20 +322,20 @@ pub fn bench_protocol_text_echo_64b(mut b: std.perf.Bencher) -> u64 {
     let template: Vec<u8> = vec_sized(64u64, 0x61u8)
     let acc: u64 = 0u64
     while b.step() {
-        let text: str = std.bytes.to_str(template.view_of()) ?? ""
-        left.queue(blood_websocket.Message.Text(text), Option.None) ?? blood_websocket.QueueOutcome.Queued
+        let text: str = bench_text(template)
+        bench_queue(mut left, blood_websocket.Message.Text(text))
         right.feed(left.out_view())
         left.consume_out(left.out_len())
-        let msg: Option<blood_websocket.Message> = right.poll_message(Option.None) ?? Option.None
+        let msg: Option<blood_websocket.Message> = bench_poll(mut right)
         match msg {
-            .Some(m) => { right.queue(m, Option.None) ?? blood_websocket.QueueOutcome.Queued },
+            .Some(m) => { bench_queue(mut right, m) },
             .None => (),
         }
         left.feed(right.out_view())
         right.consume_out(right.out_len())
-        let back: Option<blood_websocket.Message> = left.poll_message(Option.None) ?? Option.None
+        let back: Option<blood_websocket.Message> = bench_poll(mut left)
         match back {
-            .Some(m) => acc = acc.wrapping_add(m.len()),
+            .Some(m) => acc = acc.wrapping_add(message_checksum(move m)),
             .None => acc = acc.wrapping_add(1u64),
         }
     }

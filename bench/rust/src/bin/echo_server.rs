@@ -1,4 +1,6 @@
-//! Minimal tungstenite echo server: thread per connection, mirrors the Blood echo example.
+//! Stock tungstenite echo server: thread per connection, default WebSocketConfig, and `send()`
+//! (write + flush) per reply. The Blood example is deliberately tuned (dedicated poller, batched
+//! output); see README's e2e caveat — this is not a library-only comparison.
 use std::net::TcpListener;
 use std::thread;
 use tungstenite::{accept, Message};

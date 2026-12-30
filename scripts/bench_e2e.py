@@ -16,9 +16,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BLOOD_BIN = os.environ.get("BLOOD_BIN", os.path.join(ROOT, "echo"))
 RUST_ECHO = os.environ.get("RUST_ECHO", os.path.join(ROOT, "bench/rust/target/release/echo_server"))
 LOADGEN = os.environ.get("LOADGEN", os.path.join(ROOT, "bench/rust/target/release/loadgen"))
-TOTAL_MB = os.environ.get("TOTAL_MB", "64")
-ROUNDS = int(os.environ.get("ROUNDS", "3"))
-LATENCY_ROUNDS = int(os.environ.get("LATENCY_ROUNDS", "7"))
+TOTAL_MB = os.environ.get("TOTAL_MB", "256")
+ROUNDS = int(os.environ.get("ROUNDS", "9"))
+LATENCY_ROUNDS = int(os.environ.get("LATENCY_ROUNDS", "9"))
 
 
 def pick_port():
@@ -77,8 +77,8 @@ def main():
         thr_scenarios = [
             ("1 conn, 32 KiB msgs, window 32", TOTAL_MB, lambda u: ["thr", u, TOTAL_MB, "32768", "32"]),
             ("1 conn, 4 KiB msgs, window 32", TOTAL_MB, lambda u: ["thr", u, TOTAL_MB, "4096", "32"]),
-            ("1 conn, 1 KiB msgs, window 128", "32", lambda u: ["thr", u, "32", "1024", "128"]),
-            ("1 conn, 64 B msgs, window 256", "8", lambda u: ["thr", u, "8", "64", "256"]),
+            ("1 conn, 1 KiB msgs, window 128 (64 MB)", "64", lambda u: ["thr", u, "64", "1024", "128"]),
+            ("1 conn, 64 B msgs, window 256 (16 MB)", "16", lambda u: ["thr", u, "16", "64", "256"]),
             ("8 conns, 16 KiB msgs, window 16", TOTAL_MB, lambda u: ["conns", u, "8", TOTAL_MB, "16384", "16"]),
             ("8 conns, 32 KiB msgs, window 32", TOTAL_MB, lambda u: ["conns", u, "8", TOTAL_MB, "32768", "32"]),
         ]
@@ -95,7 +95,7 @@ def main():
         rl = statistics.median(latency["rust"]) / 1e6
         bl99 = statistics.median(latency_p99["blood"]) / 1e6
         rl99 = statistics.median(latency_p99["rust"]) / 1e6
-        print(f"# throughput rounds={ROUNDS}, latency rounds={LATENCY_ROUNDS} (4000 RTT each), total_mb={TOTAL_MB}, MB/s = 10^6 payload bytes echoed/s\n")
+        print(f"# throughput rounds={ROUNDS}, latency rounds={LATENCY_ROUNDS} (4000 RTT each), total_mb={TOTAL_MB} for large-message rows, MB/s = 10^6 payload bytes echoed/s\n")
         print("## Latency: 64-byte binary echo, 4000 sequential round trips (median of rounds)\n")
         print("| Metric | Blood HTTP echo | Rust tungstenite echo | Blood / Rust |")
         print("| --- | ---: | ---: | ---: |")

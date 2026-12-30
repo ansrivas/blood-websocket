@@ -46,6 +46,22 @@ fn sample_payload(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i & 0xff) as u8).collect()
 }
 
+/// Checksum shared with the Blood benches: length plus the first payload byte, so a truncated
+/// or mistyped echo changes the reported value instead of silently counting as work.
+fn message_checksum(msg: Message) -> u64 {
+    match msg {
+        Message::Binary(b) => {
+            let first = b.first().copied().unwrap_or(0) as u64;
+            (b.len() as u64).wrapping_add(first)
+        }
+        Message::Text(t) => {
+            let first = t.as_bytes().first().copied().unwrap_or(0) as u64;
+            (t.len() as u64).wrapping_add(first)
+        }
+        _ => 1,
+    }
+}
+
 /// Config whose read buffer just fits one frame. tungstenite zero-fills up to `read_buffer_size`
 /// (128 KiB by default) before every read, which would swamp the protocol cost measured here.
 fn config(max_frame: usize) -> WebSocketConfig {
@@ -137,8 +153,8 @@ fn decode_loop(masked: bool) -> impl FnMut() -> u64 {
     move || {
         ws.get_mut().pos = 0;
         match ws.read() {
-            Ok(Message::Binary(b)) => b.len() as u64,
-            _ => 1,
+            Ok(msg) => message_checksum(msg),
+            Err(_) => 1,
         }
     }
 }
@@ -171,8 +187,8 @@ fn fragmented_text_loop() -> impl FnMut() -> u64 {
     move || {
         ws.get_mut().pos = 0;
         match ws.read() {
-            Ok(Message::Text(t)) => t.len() as u64,
-            _ => 1,
+            Ok(msg) => message_checksum(msg),
+            Err(_) => 1,
         }
     }
 }
@@ -231,10 +247,7 @@ impl ProtocolEcho {
         self.right.write(msg).expect("right write");
         self.right.flush().expect("right flush");
         deliver(self.right.get_mut(), self.left.get_mut());
-        match self.left.read().expect("left read") {
-            Message::Binary(b) => black_box(b.len() as u64),
-            _ => 1,
-        }
+        black_box(message_checksum(self.left.read().expect("left read")))
     }
 }
 
@@ -266,9 +279,6 @@ impl TextEcho {
         self.right.write(msg).expect("right write");
         self.right.flush().expect("right flush");
         deliver(self.right.get_mut(), self.left.get_mut());
-        match self.left.read().expect("left read") {
-            Message::Text(t) => black_box(t.len() as u64),
-            _ => 1,
-        }
+        black_box(message_checksum(self.left.read().expect("left read")))
     }
 }
