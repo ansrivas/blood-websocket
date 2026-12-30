@@ -1,0 +1,12 @@
+[package]
+name = "ws_bench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tungstenite = { path = "../../vendor/tungstenite-rs", features = ["handshake", "url"] }
+bytes = "1.9.0"
+
+[profile.release]
+debug = false
+overflow-checks = true

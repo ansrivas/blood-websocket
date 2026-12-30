@@ -1,0 +1,81 @@
+/// Client-to-server frame masking (RFC 6455 §5.3; port of `tungstenite::protocol::frame::mask`).
+namespace blood_websocket
+
+/// Draws a fresh 4-byte masking key from the host CSPRNG.
+pub fn generate_mask() -> [u8; 4] needs { std.sys.Random } fails { std.os.Errno } {
+    let key: Vec<u8> = std.sys.Random.bytes(4u64)?
+    [key[0], key[1], key[2], key[3]]
+}
+
+/// XORs `buf` in place with the repeating 4-byte `mask`.
+///
+/// Uses 32-byte SIMD blocks when available (mask repeats every 4 bytes, so 32-byte blocks
+/// starting at offset 0 stay aligned) and finishes the <32-byte tail scalar.
+pub fn apply_mask(mut buf: [u8], mask: [u8; 4]) {
+    let n: u64 = buf.len
+    if n == 0u64 { return }
+    let at: u64 = 0u64
+    let k0: u8 = mask[0]
+    let k1: u8 = mask[1]
+    let k2: u8 = mask[2]
+    let k3: u8 = mask[3]
+    if n >= 32u64 {
+        let kvec: simd<u8, 32> = std.simd.u8x32.from_array([
+            k0, k1, k2, k3, k0, k1, k2, k3, k0, k1, k2, k3, k0, k1, k2, k3,
+            k0, k1, k2, k3, k0, k1, k2, k3, k0, k1, k2, k3, k0, k1, k2, k3,
+        ])
+        while at + 32u64 <= n {
+            let v: simd<u8, 32> = std.simd.u8x32.load_slice(buf, at)
+            std.simd.u8x32.store_slice(v ^ kvec, mut buf, at)
+            at += 32u64
+        }
+    }
+    while at < n {
+        buf[at] = buf[at] ^ mask[at & 3u64]
+        at += 1u64
+    }
+}
+
+/// Appends `src ^ key` (repeating 4-byte key) to `out` in one fused copy+XOR pass.
+/// Large payloads (>=128 bytes) use a 256-byte key pad with `SpareWriter.push_xor`;
+/// small payloads copy then mask in place (avoids SIMD pad setup overhead).
+pub fn xor_key_into(mut out: std.bytes.Bytes, src: [u8], key: [u8; 4]) {
+    let n: u64 = src.len
+    if n == 0u64 { return }
+    if n < 128u64 {
+        let start: u64 = out.len()
+        out.push_bytes(src)
+        apply_mask(mut out.slice_mut(start, start + n), key)
+        return
+    }
+    let k0: u8 = key[0]
+    let k1: u8 = key[1]
+    let k2: u8 = key[2]
+    let k3: u8 = key[3]
+    let kvec: simd<u8, 32> = std.simd.u8x32.from_array([
+        k0, k1, k2, k3, k0, k1, k2, k3, k0, k1, k2, k3, k0, k1, k2, k3,
+        k0, k1, k2, k3, k0, k1, k2, k3, k0, k1, k2, k3, k0, k1, k2, k3,
+    ])
+    let pad: [u8; 256] = [0u8; 256]
+    for j in 0u64..8u64 {
+        std.simd.u8x32.store(kvec, mut pad, j * 32u64)
+    }
+    let _ = out.write_spare(n, |mut w: std.bytes.SpareWriter| -> () {
+        let at: u64 = 0u64
+        while at < n {
+            let rem: u64 = n - at
+            let take: u64 = if rem < 256u64 { rem } else { 256u64 }
+            w.push_xor(src[at..at + take], pad[0..take])
+            at += take
+        }
+    })
+}
+
+/// Scalar reference implementation of [[apply_mask]] (same result; used by tests).
+priv fn apply_mask_fallback(mut buf: [u8], mask: [u8; 4]) {
+    let i: u64 = 0u64
+    while i < buf.len {
+        buf[i] = buf[i] ^ mask[i & 3u64]
+        i += 1u64
+    }
+}

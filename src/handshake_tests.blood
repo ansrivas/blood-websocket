@@ -1,0 +1,267 @@
+namespace blood_websocket
+
+priv const RFC_KEY: str = "dGhlIHNhbXBsZSBub25jZQ=="
+priv const RFC_ACCEPT: str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+// ===================== Keys and accept derivation =====================
+
+test "RFC 6455 sample key derives the published accept value" {
+    assert key_is_valid(RFC_KEY)
+    assert derive_accept_key(RFC_KEY) == RFC_ACCEPT
+}
+
+test "invalid Sec-WebSocket-Key values are rejected" {
+    assert !key_is_valid("")
+    assert !key_is_valid("dGhlIHNhbXBsZSBub25jZQ==AAAAAAAAAA")
+    assert !key_is_valid("dGhlIHNhbXBsZSBub25jZQ!!")
+    assert !key_is_valid("AAAAAAAAAAAAAAAAAAAAAAAA")
+    assert derive_accept_key("different-key-24-chars!") != RFC_ACCEPT
+}
+
+// ===================== Server handshake =====================
+
+priv fn accept(
+    method: http.Method,
+    minor: u8,
+    conn: Option<str>,
+    upgrade: Option<str>,
+    version: Option<str>,
+    key: Option<str>,
+    proto: Option<str>,
+    options: AcceptOptions,
+) -> AcceptOutcome {
+    accept_fields(method, minor, conn, upgrade, version, key, proto, options)
+}
+
+test "valid upgrade request is accepted with the RFC accept header" {
+    let outcome = accept(.Get, 1u8, Option.Some("keep-alive, Upgrade"), Option.Some("WebSocket"), Option.Some("13"), Option.Some(RFC_KEY), Option.None, AcceptOptions.new())
+    match outcome {
+        AcceptOutcome.Accepted { head, accept_key, protocol, .. } => {
+            assert accept_key == RFC_ACCEPT
+            assert protocol is Option.None
+            assert head.status == 101u16
+            assert (head.header("Connection") ?? "") == "Upgrade"
+            assert (head.header("Upgrade") ?? "") == "websocket"
+            assert (head.header("Sec-WebSocket-Accept") ?? "") == RFC_ACCEPT
+        },
+        AcceptOutcome.Rejected { .. } => assert false,
+    }
+}
+
+test "non-GET or HTTP/1.0 handshakes are rejected" {
+    match accept(.Post, 1u8, Option.Some("Upgrade"), Option.Some("websocket"), Option.Some("13"), Option.Some(RFC_KEY), Option.None, AcceptOptions.new()) {
+        AcceptOutcome.Rejected { status, error, .. } => {
+            assert status == 405u16
+            assert error is Error.Protocol { error: ProtocolError.WrongHttpMethod }
+        },
+        _ => assert false,
+    }
+    match accept(.Get, 0u8, Option.Some("Upgrade"), Option.Some("websocket"), Option.Some("13"), Option.Some(RFC_KEY), Option.None, AcceptOptions.new()) {
+        AcceptOutcome.Rejected { status, error, .. } => {
+            assert status == 400u16
+            assert error is Error.Protocol { error: ProtocolError.WrongHttpVersion }
+        },
+        _ => assert false,
+    }
+}
+
+test "missing or wrong upgrade headers are rejected with 400 or 426" {
+    match accept(.Get, 1u8, Option.None, Option.Some("websocket"), Option.Some("13"), Option.Some(RFC_KEY), Option.None, AcceptOptions.new()) {
+        AcceptOutcome.Rejected { status, error, .. } => {
+            assert status == 400u16
+            assert error is Error.Protocol { error: ProtocolError.MissingConnectionUpgradeHeader }
+        },
+        _ => assert false,
+    }
+    match accept(.Get, 1u8, Option.Some("keep-alive"), Option.Some("websocket"), Option.Some("13"), Option.Some(RFC_KEY), Option.None, AcceptOptions.new()) {
+        AcceptOutcome.Rejected { error, .. } => assert error is Error.Protocol { error: ProtocolError.MissingConnectionUpgradeHeader },
+        _ => assert false,
+    }
+    match accept(.Get, 1u8, Option.Some("Upgrade"), Option.Some("not-websocket"), Option.Some("13"), Option.Some(RFC_KEY), Option.None, AcceptOptions.new()) {
+        AcceptOutcome.Rejected { error, .. } => assert error is Error.Protocol { error: ProtocolError.MissingUpgradeWebSocketHeader },
+        _ => assert false,
+    }
+    match accept(.Get, 1u8, Option.Some("Upgrade"), Option.Some("websocket"), Option.Some("8"), Option.Some(RFC_KEY), Option.None, AcceptOptions.new()) {
+        AcceptOutcome.Rejected { status, error, head, .. } => {
+            assert status == 426u16
+            assert error is Error.Protocol { error: ProtocolError.MissingSecWebSocketVersionHeader }
+            assert (head.header("Sec-WebSocket-Version") ?? "") == "13"
+            assert (head.header("Upgrade") ?? "") == "websocket"
+            assert (head.header("Connection") ?? "") == "Upgrade"
+        },
+        _ => assert false,
+    }
+    match accept(.Get, 1u8, Option.Some("Upgrade"), Option.Some("websocket"), Option.Some("13"), Option.None, Option.None, AcceptOptions.new()) {
+        AcceptOutcome.Rejected { error, .. } => assert error is Error.Protocol { error: ProtocolError.MissingSecWebSocketKey },
+        _ => assert false,
+    }
+    match accept(.Get, 1u8, Option.Some("Upgrade"), Option.Some("websocket"), Option.Some("13"), Option.Some("bad"), Option.None, AcceptOptions.new()) {
+        AcceptOutcome.Rejected { error, .. } => assert error is Error.Protocol { error: ProtocolError.InvalidSecWebSocketKey },
+        _ => assert false,
+    }
+}
+
+test "subprotocol negotiation picks the server-preferred offered protocol" {
+    let opts = AcceptOptions { supported_protocols: ["superchat", "chat", "json"] }
+    match accept(.Get, 1u8, Option.Some("Upgrade"), Option.Some("websocket"), Option.Some("13"), Option.Some(RFC_KEY), Option.Some("chat, unknown"), opts) {
+        AcceptOutcome.Accepted { head, protocol, .. } => {
+            assert protocol is Option.Some("chat")
+            assert (head.header("Sec-WebSocket-Protocol") ?? "") == "chat"
+        },
+        _ => assert false,
+    }
+}
+
+test "malformed and unacceptable subprotocol offers are handled" {
+    let opts = AcceptOptions { supported_protocols: ["chat"] }
+    match accept(.Get, 1u8, Option.Some("Upgrade"), Option.Some("websocket"), Option.Some("13"), Option.Some(RFC_KEY), Option.Some("chat,,x"), opts) {
+        AcceptOutcome.Rejected { status, error, .. } => {
+            assert status == 400u16
+            assert error is Error.Protocol { error: ProtocolError.SecWebSocketSubProtocolError { error: SubProtocolError.InvalidSubProtocol } }
+        },
+        _ => assert false,
+    }
+    let required = AcceptOptions { supported_protocols: ["chat"], require_protocol: true }
+    match accept(.Get, 1u8, Option.Some("Upgrade"), Option.Some("websocket"), Option.Some("13"), Option.Some(RFC_KEY), Option.None, required) {
+        AcceptOutcome.Rejected { status, error, .. } => {
+            assert status == 400u16
+            assert error is Error.Protocol { error: ProtocolError.SecWebSocketSubProtocolError { error: SubProtocolError.NoSubProtocol } }
+        },
+        _ => assert false,
+    }
+    // Unsupported offer with optional protocol is accepted without a protocol header.
+    match accept(.Get, 1u8, Option.Some("Upgrade"), Option.Some("websocket"), Option.Some("13"), Option.Some(RFC_KEY), Option.Some("other"), opts) {
+        AcceptOutcome.Accepted { head, protocol, .. } => {
+            assert protocol is Option.None
+            assert head.header("Sec-WebSocket-Protocol") is Option.None
+        },
+        _ => assert false,
+    }
+}
+
+// ===================== Client handshake helpers =====================
+
+test "generated client request matches the RFC layout" {
+    let req = generate_client_request(RFC_KEY, "example.com", "/chat", ["chat", "superchat"]) ?? return
+    let expected = "GET /chat HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: chat, superchat\r\n\r\n"
+    assert req == expected
+    let none = generate_client_request(RFC_KEY, "example.com", "/ws", []) ?? return
+    assert none == "GET /ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+}
+
+test "client response verification" {
+    let ok: bool = try {
+        verify_client_response(101u16, Option.Some("websocket"), Option.Some("Upgrade"), Option.Some(RFC_ACCEPT), Option.None, Option.None, RFC_ACCEPT, [])?
+        true
+    } catch { _ => false }
+    assert ok
+    let bad_status: bool = try {
+        verify_client_response(200u16, Option.Some("websocket"), Option.Some("Upgrade"), Option.Some(RFC_ACCEPT), Option.None, Option.None, RFC_ACCEPT, [])?
+        false
+    } catch { Error.Http { status } => { assert status == 200u16; true }, _ => false }
+    assert bad_status
+    let bad_accept: bool = try {
+        verify_client_response(101u16, Option.Some("websocket"), Option.Some("Upgrade"), Option.Some("wrong"), Option.None, Option.None, RFC_ACCEPT, [])?
+        false
+    } catch { Error.Protocol { error } => { assert error is .SecWebSocketAcceptKeyMismatch; true }, _ => false }
+    assert bad_accept
+    let unexpected_proto: bool = try {
+        verify_client_response(101u16, Option.Some("websocket"), Option.Some("Upgrade"), Option.Some(RFC_ACCEPT), Option.Some("chat"), Option.None, RFC_ACCEPT, [])?
+        false
+    } catch { Error.Protocol { error } => { assert error is .SecWebSocketSubProtocolError { error: .ServerSentSubProtocolNoneRequested }; true }, _ => false }
+    assert unexpected_proto
+    let declined_proto: bool = try {
+        verify_client_response(101u16, Option.Some("websocket"), Option.Some("Upgrade"), Option.Some(RFC_ACCEPT), Option.None, Option.None, RFC_ACCEPT, ["chat"])?
+        true
+    } catch { _ => false }
+    assert declined_proto
+    let token_list_conn: bool = try {
+        verify_client_response(101u16, Option.Some("websocket"), Option.Some("keep-alive, Upgrade"), Option.Some(RFC_ACCEPT), Option.None, Option.None, RFC_ACCEPT, [])?
+        true
+    } catch { _ => false }
+    assert token_list_conn
+    let bad_conn_token: bool = try {
+        verify_client_response(101u16, Option.Some("websocket"), Option.Some("Not Upgrade"), Option.Some(RFC_ACCEPT), Option.None, Option.None, RFC_ACCEPT, [])?
+        false
+    } catch { Error.Protocol { error } => { assert error is .MissingConnectionUpgradeHeader; true }, _ => false }
+    assert bad_conn_token
+    let good_proto: bool = try {
+        verify_client_response(101u16, Option.Some("websocket"), Option.Some("Upgrade"), Option.Some(RFC_ACCEPT), Option.Some("chat"), Option.None, RFC_ACCEPT, ["chat", "x"])?
+        true
+    } catch { _ => false }
+    assert good_proto
+    let unsolicited_ext: bool = try {
+        verify_client_response(101u16, Option.Some("websocket"), Option.Some("Upgrade"), Option.Some(RFC_ACCEPT), Option.None, Option.Some("permessage-deflate"), RFC_ACCEPT, [])?
+        false
+    } catch { Error.Protocol { error } => { assert error is .UnsupportedExtension; true }, _ => false }
+    assert unsolicited_ext
+    let invalid_proto: bool = try {
+        verify_client_response(101u16, Option.Some("websocket"), Option.Some("Upgrade"), Option.Some(RFC_ACCEPT), Option.Some("nope"), Option.None, RFC_ACCEPT, ["chat"])?
+        false
+    } catch { Error.Protocol { error } => { assert error is .SecWebSocketSubProtocolError { error: .InvalidSubProtocol }; true }, _ => false }
+    assert invalid_proto
+}
+
+// ===================== Real pkg/http Request wiring =====================
+
+priv fn request_from_wire(text: str) -> Option<http.Request> {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw.push_str(text)
+    let last_scan: u64 = 0u64
+    let end: u64 = try { http.scan_head(raw.view_of(), mut last_scan)? } catch { _ => return Option.None }
+    let head: http.RequestHead = try { http.parse_head(raw.view_of(), end)? } catch { _ => return Option.None }
+    Option.Some(http.Request.from_wire(http.WireRequest {
+        head,
+        body: std.bytes.Span { off: end.to_u32(), len: 0u32 },
+    }, move raw))
+}
+
+test "accept_request consumes a parsed pkg/http request" {
+    let text = "GET /ws HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    let .Some(req) = request_from_wire(text) else { assert false; return }
+    match accept_request(req, AcceptOptions.new()) {
+        AcceptOutcome.Accepted { head, accept_key, .. } => {
+            assert accept_key == RFC_ACCEPT
+            assert head.status == 101u16
+        },
+        _ => assert false,
+    }
+    let bad = "GET /ws HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    let .Some(req2) = request_from_wire(bad) else { assert false; return }
+    match accept_request(req2, AcceptOptions.new()) {
+        AcceptOutcome.Rejected { status, .. } => assert status == 400u16,
+        _ => assert false,
+    }
+}
+
+test "client request rejects duplicate subprotocols" {
+    let dup: bool = try {
+        let _ = generate_client_request(RFC_KEY, "example.com", "/ws", ["chat", "chat"])?
+        false
+    } catch { Error.Protocol { error } => { assert error is .SecWebSocketSubProtocolError { error: .InvalidSubProtocol }; true }, _ => false }
+    assert dup
+}
+
+test "426 rejection helper carries version and upgrade hints" {
+    let resp = rejection_response(Error.Protocol { error: .MissingSecWebSocketVersionHeader })
+    assert resp.status == 426u16
+    assert (resp.header("Sec-WebSocket-Version") ?? "") == "13"
+    assert (resp.header("Upgrade") ?? "") == "websocket"
+    assert (resp.header("Connection") ?? "") == "Upgrade"
+}
+
+
+test "client request rejects relative and fragment targets" {
+    let bad_relative: bool = try {
+        let _ = generate_client_request(RFC_KEY, "example.com", "relative", [])?
+        false
+    } catch { Error.Protocol { .. } => true, _ => false }
+    assert bad_relative
+    let bad_fragment: bool = try {
+        let _ = generate_client_request(RFC_KEY, "example.com", "/ws#frag", [])?
+        false
+    } catch { Error.Protocol { .. } => true, _ => false }
+    assert bad_fragment
+    let query_ok: str = generate_client_request(RFC_KEY, "example.com", "?x=1", []) ?? return
+    assert query_ok.starts_with("GET /?x=1 HTTP/1.1")
+}

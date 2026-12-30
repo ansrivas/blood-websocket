@@ -1,0 +1,6 @@
+namespace blood_ws_echo
+
+test "poller inbox starts empty" {
+    let inbox = Inbox.new()
+    assert inbox.pending.len() == 0u64
+}

@@ -1,0 +1,147 @@
+namespace blood_websocket
+
+// ===================== Header parse =====================
+
+priv fn empty_parsed() -> ParsedHeader {
+    ParsedHeader { header: FrameHeader.new(), length: 0u64, consumed: 0u64 }
+}
+
+priv fn parse_or_empty(raw: [u8]) -> ParsedHeader {
+    let got: Option<ParsedHeader> = try { FrameHeader.parse(raw)? } catch { _ => Option.None }
+    match got {
+        .Some(p) => p,
+        .None => empty_parsed(),
+    }
+}
+
+/// True only when `raw` is a valid-but-truncated header (no parse error and no full header).
+priv fn is_incomplete(raw: [u8]) -> bool {
+    let r: Result<Option<ParsedHeader>, Error> = try { .Ok(FrameHeader.parse(raw)?) } catch { _ => .Err(Error.AlreadyClosed) }
+    match r {
+        .Ok(.None) => true,
+        _ => false,
+    }
+}
+
+priv fn parse_error(raw: [u8]) -> Option<ProtocolError> {
+    try {
+        let _ = FrameHeader.parse(raw)?
+        Option.None
+    } catch {
+        Error.Protocol { error } => Option.Some(error),
+        _ => Option.None,
+    }
+}
+
+priv fn close_error(move f: Frame) -> Option<Error> {
+    try {
+        let _ = f.into_close()?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+}
+
+test "parses the tungstenite sample frame header" {
+    let raw: [u8] = [0x82u8, 0x07u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8]
+    let p: ParsedHeader = parse_or_empty(raw)
+    assert p.length == 7u64
+    assert p.consumed == 2u64
+    assert p.header.is_final
+    assert p.header.opcode is .Data(.Binary)
+    assert !p.header.rsv1
+    assert p.header.mask is Option.None
+}
+
+test "incomplete headers report none" {
+    assert is_incomplete(b"")
+    assert is_incomplete(b"\x82")
+    assert is_incomplete(b"\x81\x7e\x01")
+    assert is_incomplete(b"\x81\x7f\x00\x00\x00\x00\x00\x01\x00")
+    assert is_incomplete(b"\x81\x80\x01\x02")
+    // A complete header or an invalid one must not be reported as incomplete.
+    assert !is_incomplete(b"\x82\x00")
+    assert !is_incomplete(b"\x83\x00")
+}
+
+test "extended and 64-bit lengths parse" {
+    let p16: ParsedHeader = parse_or_empty(b"\x81\x7e\x01\x00")
+    assert p16.length == 256u64
+    assert p16.consumed == 4u64
+    let raw64: [u8] = [0x82u8, 0x7fu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8]
+    let p64: ParsedHeader = parse_or_empty(raw64)
+    assert p64.length == 65536u64
+    assert p64.consumed == 10u64
+}
+
+test "non-minimal and overflow lengths are rejected" {
+    assert parse_error(b"\x81\x7e\x00\x7d") is .Some(.InvalidLength)
+    assert parse_error(b"\x81\x7f\x00\x00\x00\x00\x00\x00\xff\xff") is .Some(.InvalidLength)
+    assert parse_error(b"\x81\x7f\x80\x00\x00\x00\x00\x00\x00\x00") is .Some(.InvalidLength)
+}
+
+test "reserved opcodes fail to parse" {
+    assert parse_error(b"\x83\x00") is .Some(.InvalidOpcode { code: 3u8 })
+    assert parse_error(b"\x8b\x00") is .Some(.InvalidOpcode { code: 11u8 })
+}
+
+// ===================== Format / roundtrip =====================
+
+test "ping formats like tungstenite" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let f = Frame.ping(std.bytes.Bytes.from_vec(b"\x01\x02"))
+    Frame.format_into(mut out, f)
+    assert out.view_of() == b"\x89\x02\x01\x02"
+}
+
+test "round-trips payload lengths with and without mask" {
+    let sizes: [u64; 5] = [0u64, 125u64, 126u64, 65535u64, 65536u64]
+    for len in sizes {
+        for masked in [false, true] {
+            let payload: std.bytes.Bytes = std.bytes.Bytes.zeroed(len)
+            if len > 0u64 { payload.set(0u64, 7u8) }
+            let h = FrameHeader {
+                is_final: true,
+                rsv1: false,
+                rsv2: false,
+                rsv3: false,
+                opcode: .Data(.Binary),
+                mask: if masked { Option.Some([1u8, 2u8, 3u8, 4u8]) } else { Option.None },
+            }
+            let f = Frame.from_payload(h, move payload)
+            let encoded: std.bytes.Bytes = Frame.to_bytes(f)
+            let p: ParsedHeader = parse_or_empty(encoded.view_of())
+            assert p.length == len
+            assert (p.header.mask is Option.Some(_)) == masked
+            assert encoded.len() == p.consumed + len
+            let raw: [u8] = encoded.view_of()
+            let body: std.bytes.Bytes = std.bytes.Bytes.new()
+            body.push_bytes(raw[p.consumed..p.consumed + len])
+            if masked {
+                apply_mask(mut body.slice_mut(0u64, len), [1u8, 2u8, 3u8, 4u8])
+            }
+            if len > 0u64 {
+                assert body.byte(0u64) == 7u8
+            }
+        }
+    }
+}
+
+test "close frame round-trips code and reason" {
+    let f = Frame.close(Option.Some(CloseFrame { code: .Normal, reason: "bye" }))
+    let got: Option<CloseFrame> = try { f.into_close()? } catch { _ => Option.None }
+    let decoded = got ?? CloseFrame { code: .Normal, reason: "missing" }
+    assert decoded.code == CloseCode.Normal
+    assert decoded.reason == "bye"
+}
+
+test "close frame edge cases" {
+    let empty = Frame.close(Option.None)
+    let none: Option<CloseFrame> = try { empty.into_close()? } catch { _ => Option.None }
+    assert none is Option.None
+    let one = Frame.from_payload(FrameHeader { opcode: .Control(.Close), ..FrameHeader.new() }, std.bytes.Bytes.from_vec(b"\x03"))
+    let bad = close_error(move one)
+    assert bad is Option.Some(Error.Protocol { error: ProtocolError.InvalidCloseSequence })
+    let bad_utf8 = Frame.from_payload(FrameHeader { opcode: .Control(.Close), ..FrameHeader.new() }, std.bytes.Bytes.from_vec(b"\x03\xe8\xff"))
+    assert close_error(move bad_utf8) is Option.Some(Error.Utf8 { at: 2u64 })
+}

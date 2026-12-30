@@ -1,0 +1,102 @@
+namespace blood_websocket
+
+priv fn policy_of(unmask: bool, accept: bool) -> MaskPolicy {
+    if !unmask { MaskPolicy.Client }
+    else if accept { MaskPolicy.ServerAcceptUnmasked }
+    else { MaskPolicy.ServerStrict }
+}
+
+priv fn pull(mut c: FrameCodec, max: Option<u64>, unmask: bool, accept: bool) -> Option<Frame> {
+    let r: Option<Frame> = try { c.next_frame(max, policy_of(unmask, accept))? } catch { _ => Option.None }
+    r
+}
+
+priv fn pull_error(mut c: FrameCodec, max: Option<u64>, unmask: bool, accept: bool) -> Option<Error> {
+    try {
+        let _ = c.next_frame(max, policy_of(unmask, accept))?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+}
+
+test "decodes two frames from one buffer and stops at partial third" {
+    let raw: [u8] = [
+        0x82u8, 0x07u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+        0x82u8, 0x03u8, 0x03u8, 0x02u8, 0x01u8,
+        0x99u8,
+    ]
+    let codec = FrameCodec.new()
+    codec.push_in(raw)
+    let .Some(f1) = pull(mut codec, Option.None, false, false) else { assert false; return }
+    assert Frame.payload(f1) == b"\x01\x02\x03\x04\x05\x06\x07"
+    let .Some(f2) = pull(mut codec, Option.None, false, false) else { assert false; return }
+    assert Frame.payload(f2) == b"\x03\x02\x01"
+    assert pull(mut codec, Option.None, false, false) is Option.None
+    assert codec.in_len() == 1u64
+}
+
+test "frame split across pushes completes only on last byte" {
+    let codec = FrameCodec.new()
+    codec.push_in(b"\x82\x05he")
+    assert pull(mut codec, Option.None, false, false) is Option.None
+    codec.push_in(b"llo")
+    let .Some(f) = pull(mut codec, Option.None, false, false) else { assert false; return }
+    assert Frame.payload(f) == b"hello"
+}
+
+test "from_partially_read handles pipelined handshake tail bytes" {
+    let codec = FrameCodec.from_partially_read(std.bytes.Bytes.from_vec(b"\x82\x07\x01"))
+    codec.push_in(b"\x02\x03\x04\x05\x06\x07")
+    let .Some(f) = pull(mut codec, Option.None, false, false) else { assert false; return }
+    assert Frame.payload(f) == b"\x01\x02\x03\x04\x05\x06\x07"
+}
+
+test "oversized frame fails as soon as its header arrives" {
+    let codec = FrameCodec.new()
+    codec.push_in(b"\x82\x07")
+    let err = pull_error(mut codec, Option.Some(5u64), false, false)
+    assert err is Option.Some(Error.Capacity { error: CapacityError.MessageTooLong { size: 7u64, max: 5u64 } })
+}
+
+test "server rejects unmasked frames unless configured otherwise" {
+    let raw: [u8] = [0x82u8, 0x02u8, 0x68u8, 0x69u8]
+    let codec = FrameCodec.new()
+    codec.push_in(raw)
+    assert pull_error(mut codec, Option.None, true, false) is Option.Some(Error.Protocol { error: ProtocolError.UnmaskedFrameFromClient })
+    let codec2 = FrameCodec.new()
+    codec2.push_in(raw)
+    assert pull(mut codec2, Option.None, true, true) is Option.Some(_)
+}
+
+test "server unmasks masked client frames and clears the mask bit" {
+    let masked = Frame.ping(std.bytes.Bytes.from_vec(b"abc"))
+    Frame.set_mask(mut masked, Option.Some([0x37u8, 0xfau8, 0x21u8, 0x3du8]))
+    let wire: std.bytes.Bytes = Frame.to_bytes(masked)
+    let codec = FrameCodec.new()
+    codec.push_in(wire.view_of())
+    let .Some(f) = pull(mut codec, Option.None, true, false) else { assert false; return }
+    assert !Frame.is_masked(f)
+    assert Frame.payload(f) == b"abc"
+}
+
+test "client keeps masked frames intact so protocol can reject them" {
+    let masked = Frame.ping(std.bytes.Bytes.from_vec(b"abc"))
+    Frame.set_mask(mut masked, Option.Some([1u8, 2u8, 3u8, 4u8]))
+    let wire: std.bytes.Bytes = Frame.to_bytes(masked)
+    let codec = FrameCodec.new()
+    codec.push_in(wire.view_of())
+    let .Some(f) = pull(mut codec, Option.None, false, false) else { assert false; return }
+    assert Frame.is_masked(f)
+}
+
+test "buffer_frame respects the outgoing cap" {
+    let codec = FrameCodec.new()
+    codec.set_max_out_buffer_len(10u64)
+    let f = Frame.ping(std.bytes.Bytes.from_vec(b"12345678"))
+    assert codec.buffer_frame(f)
+    assert codec.out_len() == 10u64
+    let g = Frame.ping(std.bytes.Bytes.from_vec(b"x"))
+    assert !codec.buffer_frame(g)
+    assert codec.out_len() == 10u64
+}

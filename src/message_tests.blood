@@ -1,0 +1,86 @@
+namespace blood_websocket
+
+test "message predicates and lengths" {
+    let t = Message.text("hello")
+    assert t.is_text()
+    assert t.len() == 5u64
+    assert !t.is_empty()
+    let b = Message.binary(std.bytes.of_str("abcd"))
+    assert b.is_binary()
+    assert b.len() == 4u64
+    assert Message.binary(Vec.new<u8>()).is_empty()
+    assert Message.Close(Option.None).is_close()
+    assert Message.Close(Option.Some(CloseFrame { code: .Normal, reason: "hi" })).len() == 2u64
+    assert Message.Ping(std.bytes.of_str("x")).is_ping()
+    assert Message.Pong(std.bytes.of_str("x")).is_pong()
+}
+
+test "into_text converts binary payloads and rejects invalid utf8" {
+    let ok = Message.binary(std.bytes.of_str("ok")).into_text() ?? "bad"
+    assert ok == "ok"
+    let invalid_bytes: Vec<u8> = Vec.new<u8>()
+    invalid_bytes.push(0xffu8)
+    let bad: Option<str> = try {
+        .Some(Message.binary(move invalid_bytes).into_text()?)
+    } catch {
+        Error.Utf8 { .. } => Option.None,
+        _ => Option.None,
+    }
+    assert bad is Option.None
+}
+
+test "fragmented binary reassembles and enforces the limit" {
+    let m = IncompleteMessage.new(.Binary)
+    m.extend(b"abc", Option.Some(10u64))?
+    m.extend(b"def", Option.Some(10u64))?
+    assert m.len() == 6u64
+    let done = m.complete() ?? return
+    assert done.is_binary()
+    assert done.len() == 6u64
+
+    let over = IncompleteMessage.new(.Binary)
+    let failed: bool = try {
+        over.extend(b"123456", Option.Some(5u64))?
+        false
+    } catch {
+        Error.Capacity { error } => { assert error is .MessageTooLong { size: 6u64, max: 5u64 }; true },
+        _ => false,
+    }
+    assert failed
+}
+
+test "fragmented text validates utf8 across fragment boundaries" {
+    let m = IncompleteMessage.new(.Text)
+    m.extend(b"hi \xf0\x9f", Option.None)?
+    m.extend(b"\x98\x80", Option.None)?
+    let done = m.complete() ?? return
+    match done {
+        Message.Text(s) => assert s == "hi 😀",
+        _ => assert false,
+    }
+    let bad = IncompleteMessage.new(.Text)
+    let rejected: bool = try {
+        bad.extend(b"\xff", Option.None)?
+        false
+    } catch {
+        Error.Utf8 { .. } => true,
+        _ => false,
+    }
+    assert rejected
+}
+
+test "fragmented text that ends mid-codepoint fails to complete" {
+    let m = IncompleteMessage.new(.Text)
+    m.extend(b"ok \xe2\x82", Option.None)?
+    let got: Option<Message> = try { .Some(m.complete()?) } catch { _ => Option.None }
+    assert got is Option.None
+}
+
+test "message into_data and into_text round-trip each variant" {
+    let data = Message.text("abc").into_data()
+    assert data == std.bytes.of_str("abc")
+    let c = Message.Close(Option.Some(CloseFrame { code: .Normal, reason: "bye" }))
+    assert (c.into_text() ?? "x") == "bye"
+    let e = Message.Close(Option.None)
+    assert e.into_data().len() == 0u64
+}

@@ -1,0 +1,147 @@
+/// WebSocket error types (port of `tungstenite::error`).
+namespace blood_websocket
+
+/// Whether a capacity limit was a header count or a message size.
+@derive(std.Eq, std.Show, Copy)
+pub enum CapacityError {
+    TooManyHeaders,
+    MessageTooLong { size: u64, max: u64 },
+}
+
+/// Subprotocol negotiation failure during the client handshake.
+@derive(std.Eq, std.Show, Copy)
+pub enum SubProtocolError {
+    ServerSentSubProtocolNoneRequested,
+    InvalidSubProtocol,
+    NoSubProtocol,
+}
+
+/// URL failures for client connections.
+@derive(std.Eq, std.Show)
+pub enum UrlError {
+    TlsFeatureNotEnabled,
+    NoHostName,
+    UnableToConnect { url: str },
+    UnsupportedUrlScheme,
+    EmptyHostName,
+    NoPathOrQuery,
+}
+
+/// Wire-level protocol violations (RFC 6455 §5-§7) and handshake failures.
+@derive(std.Eq, Copy)
+pub enum ProtocolError {
+    WrongHttpMethod,
+    WrongHttpVersion,
+    MissingConnectionUpgradeHeader,
+    MissingUpgradeWebSocketHeader,
+    MissingSecWebSocketVersionHeader,
+    MissingSecWebSocketKey,
+    InvalidSecWebSocketKey,
+    SecWebSocketAcceptKeyMismatch,
+    SecWebSocketSubProtocolError { error: SubProtocolError },
+    JunkAfterRequest,
+    CustomResponseSuccessful,
+    HandshakeIncomplete,
+    SendAfterClosing,
+    ReceivedAfterClosing,
+    NonZeroReservedBits,
+    UnmaskedFrameFromClient,
+    MaskedFrameFromServer,
+    FragmentedControlFrame,
+    ControlFrameTooBig,
+    UnknownControlFrameType { code: u8 },
+    UnknownDataFrameType { code: u8 },
+    UnexpectedContinueFrame,
+    ExpectedFragment { got: Data },
+    ResetWithoutClosingHandshake,
+    InvalidOpcode { code: u8 },
+    InvalidCloseSequence,
+    InvalidLength,
+    MissingMask,
+    UnsupportedExtension,
+}
+
+/// Every failure a WebSocket connection can report (port of `tungstenite::Error`).
+@derive(std.Eq)
+pub enum Error {
+    /// Both sides sent and received a Close frame; the transport may be dropped. Not a failure.
+    ConnectionClosed,
+    /// Operating on a connection after `ConnectionClosed`.
+    AlreadyClosed,
+    Io { kind: std.sys.IoKind },
+    Capacity { error: CapacityError },
+    Protocol { error: ProtocolError },
+    WriteBufferFull,
+    Utf8 { at: u64 },
+    AttackAttempt,
+    Url { error: UrlError },
+    Http { status: u16 },
+}
+
+/// Human-readable label for an error (tests and logs; mirrors tungstenite's `Display`).
+pub fn Error.message(e: Error) -> str {
+    match e {
+        Error.ConnectionClosed => "Connection closed normally",
+        Error.AlreadyClosed => "Trying to work with closed connection",
+        Error.Io { .. } => "IO error",
+        Error.Capacity { error } => match error {
+            CapacityError.TooManyHeaders => "Too many headers",
+            CapacityError.MessageTooLong { size, max } => "Message too long: $size > $max",
+        },
+        Error.Protocol { error } => ProtocolError.message(error),
+        Error.WriteBufferFull => "Write buffer is full",
+        Error.Utf8 { .. } => "UTF-8 encoding error",
+        Error.AttackAttempt => "Attack attempt detected",
+        Error.Url { .. } => "URL error",
+        Error.Http { status } => "HTTP error: $status",
+    }
+}
+
+/// Human-readable label for a protocol error.
+pub fn ProtocolError.message(e: ProtocolError) -> str {
+    match e {
+        ProtocolError.WrongHttpMethod => "Unsupported HTTP method used - only GET is allowed",
+        ProtocolError.WrongHttpVersion => "HTTP version must be 1.1 or higher",
+        ProtocolError.MissingConnectionUpgradeHeader => "No \"Connection: upgrade\" header",
+        ProtocolError.MissingUpgradeWebSocketHeader => "No \"Upgrade: websocket\" header",
+        ProtocolError.MissingSecWebSocketVersionHeader => "No \"Sec-WebSocket-Version: 13\" header",
+        ProtocolError.MissingSecWebSocketKey => "No \"Sec-WebSocket-Key\" header",
+        ProtocolError.InvalidSecWebSocketKey => "Invalid \"Sec-WebSocket-Key\" header value",
+        ProtocolError.SecWebSocketAcceptKeyMismatch => "Key mismatch in \"Sec-WebSocket-Accept\" header",
+        ProtocolError.SecWebSocketSubProtocolError { error } => match error {
+            SubProtocolError.ServerSentSubProtocolNoneRequested => "Server sent a subprotocol but none was requested",
+            SubProtocolError.InvalidSubProtocol => "Server sent an invalid subprotocol",
+            SubProtocolError.NoSubProtocol => "Server sent no subprotocol",
+        },
+        ProtocolError.JunkAfterRequest => "Junk after client request",
+        ProtocolError.CustomResponseSuccessful => "Custom response must not be successful",
+        ProtocolError.HandshakeIncomplete => "Handshake not finished",
+        ProtocolError.SendAfterClosing => "Sending after closing is not allowed",
+        ProtocolError.ReceivedAfterClosing => "Remote sent after having closed",
+        ProtocolError.NonZeroReservedBits => "Reserved bits are non-zero",
+        ProtocolError.UnmaskedFrameFromClient => "Received an unmasked frame from client",
+        ProtocolError.MaskedFrameFromServer => "Received a masked frame from server",
+        ProtocolError.FragmentedControlFrame => "Fragmented control frame",
+        ProtocolError.ControlFrameTooBig => "Control frame too big (payload must be 125 bytes or less)",
+        ProtocolError.UnknownControlFrameType { code } => "Unknown control frame type: $code",
+        ProtocolError.UnknownDataFrameType { code } => "Unknown data frame type: $code",
+        ProtocolError.UnexpectedContinueFrame => "Continue frame but nothing to continue",
+        ProtocolError.ExpectedFragment { .. } => "While waiting for more fragments received data",
+        ProtocolError.ResetWithoutClosingHandshake => "Connection reset without closing handshake",
+        ProtocolError.InvalidOpcode { code } => "Encountered invalid opcode: $code",
+        ProtocolError.InvalidCloseSequence => "Invalid close sequence",
+        ProtocolError.InvalidLength => "Invalid or non-minimal payload length",
+        ProtocolError.MissingMask => "Client frames require a masking key",
+        ProtocolError.UnsupportedExtension => "Server selected an extension that was not requested",
+    }
+}
+
+/// Builds an `Error.Protocol` from a `ProtocolError` value.
+pub fn protocol_error(error: ProtocolError) -> Error {
+    Error.Protocol { error }
+}
+
+/// Builds an `Error.Capacity` for a message exceeding `max`.
+pub fn capacity_too_long(size: u64, max: u64) -> Error {
+    Error.Capacity { error: CapacityError.MessageTooLong { size, max } }
+}

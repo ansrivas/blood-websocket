@@ -1,0 +1,14 @@
+/// `blood_websocket`: RFC 6455 WebSocket library (tungstenite-rs port) consumable by `pkg/http`.
+Package {
+    name: "blood_websocket"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    batches: [
+        Batch { name: "blood_websocket", include: ["src/*.blood", "src/**/*.blood"], exclude: ["src/*_tests.blood", "src/**/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/*_tests.blood", "src/**/*_tests.blood"] }
+    ]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

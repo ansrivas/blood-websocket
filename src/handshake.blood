@@ -1,0 +1,309 @@
+/// RFC 6455 opening handshake (port of `tungstenite::handshake`), usable with `pkg/http`'s
+/// parsed requests and response heads, plus pure client request/response helpers.
+namespace blood_websocket
+
+/// RFC 6455 §1.3 GUID concatenated with `Sec-WebSocket-Key`.
+priv const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+/// The only protocol version this library speaks.
+pub const WS_VERSION: str = "13"
+
+/// Server options: subprotocols the server supports (in server preference order).
+pub struct AcceptOptions {
+    pub supported_protocols: Vec<str> = [],
+    pub require_protocol: bool = false,
+}
+
+/// Default server options (no subprotocol negotiated).
+pub fn AcceptOptions.new() -> AcceptOptions { AcceptOptions {} }
+
+/// Result of validating an HTTP request as a WebSocket upgrade.
+pub enum AcceptOutcome {
+    Accepted {
+        head: http.ResponseHead,
+        client_key: str,
+        accept_key: str,
+        protocol: Option<str>,
+    },
+    Rejected {
+        head: http.ResponseHead,
+        status: u16,
+        error: Error,
+    },
+}
+
+/// ASCII lowercase of `b`.
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5au8 { b + 32u8 } else { b }
+}
+
+/// Case-insensitive ASCII equality of two strings.
+priv fn eq_ci(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    let ab: [u8] = a
+    let bb: [u8] = b
+    for i in 0u64..ab.len {
+        if ascii_lower(ab[i]) != ascii_lower(bb[i]) { return false }
+    }
+    true
+}
+
+/// Whether `value` contains `Upgrade` as one comma-separated token (optional SP/HTAB around
+/// tokens; ASCII case-insensitive, RFC 9110 §5.6.1). Internal whitespace inside a token is
+/// rejected rather than treated as a separator.
+pub fn has_upgrade_token(value: str) -> bool {
+    let bytes: [u8] = value
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bytes.len {
+        let comma: bool = i == bytes.len || bytes[i] == 0x2cu8
+        if comma {
+            let lo: u64 = trim_left_ows(bytes, start, i)
+            let hi: u64 = trim_right_ows(bytes, lo, i)
+            if hi - lo == 7u64 && eq_ci_bytes(bytes[lo..hi], "Upgrade") { return true }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// First index in `bytes[from, to)` that is not SP/HTAB.
+priv fn trim_left_ows(bytes: [u8], from: u64, to: u64) -> u64 {
+    let at: u64 = from
+    while at < to && (bytes[at] == 0x20u8 || bytes[at] == 0x09u8) { at += 1u64 }
+    at
+}
+
+/// One past the last index in `bytes[from, to)` that is not SP/HTAB.
+priv fn trim_right_ows(bytes: [u8], from: u64, to: u64) -> u64 {
+    let at: u64 = to
+    while at > from && (bytes[at - 1u64] == 0x20u8 || bytes[at - 1u64] == 0x09u8) { at -= 1u64 }
+    at
+}
+
+/// ASCII case-insensitive byte-slice equality.
+priv fn eq_ci_bytes(part: [u8], want: str) -> bool {
+    let w: [u8] = want
+    if part.len != w.len { return false }
+    for i in 0u64..part.len {
+        if ascii_lower(part[i]) != ascii_lower(w[i]) { return false }
+    }
+    true
+}
+
+/// Whether `key` is a canonical 24-char standard-base64 encoding of 16 octets.
+pub fn key_is_valid(key: str) -> bool {
+    let raw: [u8] = key
+    if raw.len != 24u64 { return false }
+    let nonce: [u8; 16] = [0u8; 16]
+    let size: u64 = try {
+        std.enc.base64_decode_into(raw, std.enc.Base64.Standard, mut nonce)?
+    } catch {
+        std.Malformed { .. } => return false,
+    }
+    size == 16u64
+}
+
+/// RFC 6455 §1.3 `Sec-WebSocket-Accept` for a validated client key.
+pub fn derive_accept_key(key: str) -> str {
+    let joined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(60u64)
+    joined.push_str(key)
+    joined.push_str(WS_GUID)
+    let digest: [u8; 20] = std.crypto.sha1(joined.view_of())
+    std.enc.base64_str(digest, std.enc.Base64.Standard)
+}
+
+/// Generates a fresh 16-byte client key encoded as base64 (24 chars).
+pub fn generate_key() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw: Vec<u8> = std.sys.Random.bytes(16u64)?
+    std.enc.base64_str(raw, std.enc.Base64.Standard)
+}
+
+/// HTTP status for a rejected upgrade handshake.
+pub fn rejection_status(error: Error) -> u16 {
+    match error {
+        Error.Protocol { error: pe } => match pe {
+            ProtocolError.WrongHttpMethod => 405u16,
+            ProtocolError.MissingSecWebSocketVersionHeader => 426u16,
+            _ => 400u16,
+        },
+        _ => 400u16,
+    }
+}
+
+/// Suggested plain HTTP response for a rejected upgrade (426 carries `Sec-WebSocket-Version`,
+/// `Upgrade: websocket`, and `Connection: Upgrade`, RFC 9110 §15.5.22).
+pub fn rejection_response(error: Error) -> http.Response {
+    let status: u16 = rejection_status(error)
+    let resp: http.Response = http.Response.empty(status)
+    if status == 426u16 {
+        resp.with_header("Sec-WebSocket-Version", WS_VERSION)
+            .with_header("Upgrade", "websocket")
+            .with_header("Connection", "Upgrade")
+    } else if status == 405u16 {
+        resp.with_header("Allow", "GET")
+    } else {
+        resp
+    }
+}
+
+/// Adds a validated response header, falling back to a fresh 500 head on the impossible
+/// failure path so the caller never sees a partially built response.
+priv fn add_response_header(move h: http.ResponseHead, name: str, value: str) -> http.ResponseHead {
+    try {
+        h.with_header(name, value)?
+    } catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => http.ResponseHead.new(500u16),
+    }
+}
+
+priv fn rejected(status: u16, move error: Error) -> AcceptOutcome {
+    let base = http.ResponseHead.new(status)
+    let head: http.ResponseHead = if status == 426u16 {
+        let with_version = add_response_header(move base, "Sec-WebSocket-Version", WS_VERSION)
+        let with_upgrade = add_response_header(move with_version, "Upgrade", "websocket")
+        add_response_header(move with_upgrade, "Connection", "Upgrade")
+    } else if status == 405u16 {
+        add_response_header(move base, "Allow", "GET")
+    } else {
+        move base
+    }
+    AcceptOutcome.Rejected { head, status, error }
+}
+
+/// Parses a comma-separated list of subprotocol tokens. `None` means malformed.
+priv fn parse_protocol_list(value: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    let bytes: [u8] = value
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bytes.len {
+        let delim: bool = i == bytes.len || bytes[i] == 0x2cu8
+        if delim {
+            let lo: u64 = start
+            let hi: u64 = i
+            while lo < hi && (bytes[lo] == 0x20u8 || bytes[lo] == 0x09u8) { lo += 1u64 }
+            while hi > lo && (bytes[hi - 1u64] == 0x20u8 || bytes[hi - 1u64] == 0x09u8) { hi -= 1u64 }
+            if hi == lo { return Option.None }
+            for k in lo..hi {
+                if !http.is_tchar(bytes[k]) { return Option.None }
+            }
+            let token: str = value[lo..hi].clone()
+            // Duplicate offered protocols are a client protocol error (RFC 6455 §4.1).
+            for existing in out {
+                if existing == token { return Option.None }
+            }
+            out.push(move token)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    Option.Some(out)
+}
+
+/// Picks the first client-offered subprotocol the server supports (server preference order).
+priv fn select_protocol(offered: [str], supported: [str]) -> Option<str> {
+    for want in supported {
+        if want.len == 0u64 { continue }
+        for got in offered {
+            if got == want { return Option.Some(want.clone()) }
+        }
+    }
+    Option.None
+}
+
+/// Validates the parsed handshake fields (factored from [[accept_request]] for direct tests).
+pub fn accept_fields(
+    method: http.Method,
+    minor: u8,
+    connection: Option<str>,
+    upgrade: Option<str>,
+    version: Option<str>,
+    key: Option<str>,
+    protocol_header: Option<str>,
+    options: AcceptOptions,
+) -> AcceptOutcome {
+    if !(method is .Get) {
+        return rejected(405u16, move protocol_error(.WrongHttpMethod))
+    }
+    if minor < 1u8 {
+        return rejected(400u16, move protocol_error(.WrongHttpVersion))
+    }
+    let .Some(conn) = connection else {
+        return rejected(400u16, move protocol_error(.MissingConnectionUpgradeHeader))
+    }
+    if !has_upgrade_token(conn) {
+        return rejected(400u16, move protocol_error(.MissingConnectionUpgradeHeader))
+    }
+    let .Some(upg) = upgrade else {
+        return rejected(400u16, move protocol_error(.MissingUpgradeWebSocketHeader))
+    }
+    if !eq_ci(upg, "websocket") {
+        return rejected(400u16, move protocol_error(.MissingUpgradeWebSocketHeader))
+    }
+    let .Some(ver) = version else {
+        return rejected(426u16, move protocol_error(.MissingSecWebSocketVersionHeader))
+    }
+    if ver != WS_VERSION {
+        return rejected(426u16, move protocol_error(.MissingSecWebSocketVersionHeader))
+    }
+    let .Some(client_key) = key else {
+        return rejected(400u16, move protocol_error(.MissingSecWebSocketKey))
+    }
+    if !key_is_valid(client_key) {
+        return rejected(400u16, move protocol_error(.InvalidSecWebSocketKey))
+    }
+    let selected: Option<str> = Option.None
+    match protocol_header {
+        .Some(offered_value) => {
+            let maybe_list: Option<Vec<str>> = parse_protocol_list(offered_value)
+            let .Some(offered) = maybe_list else {
+                return rejected(400u16, move protocol_error(.SecWebSocketSubProtocolError { error: .InvalidSubProtocol }))
+            }
+            selected = select_protocol(offered, options.supported_protocols)
+            if options.require_protocol && selected is Option.None {
+                return rejected(400u16, move protocol_error(.SecWebSocketSubProtocolError { error: .NoSubProtocol }))
+            }
+        },
+        .None => {
+            if options.require_protocol {
+                return rejected(400u16, move protocol_error(.SecWebSocketSubProtocolError { error: .NoSubProtocol }))
+            }
+        },
+    }
+    let accept_key: str = derive_accept_key(client_key)
+    let head: http.ResponseHead = http.ResponseHead.new(101u16)
+    head = add_response_header(move head, "Connection", "Upgrade")
+    head = add_response_header(move head, "Upgrade", "websocket")
+    head = add_response_header(move head, "Sec-WebSocket-Accept", accept_key)
+    match selected {
+        .Some(proto) => {
+            head = add_response_header(move head, "Sec-WebSocket-Protocol", proto)
+        },
+        .None => (),
+    }
+    AcceptOutcome.Accepted {
+        head,
+        client_key: client_key.clone(),
+        accept_key: accept_key.clone(),
+        protocol: selected,
+    }
+}
+
+/// Validates a routed `pkg/http` request as a WebSocket upgrade and builds the `101` head.
+pub fn accept_request(req: http.Request, options: AcceptOptions) -> AcceptOutcome {
+    let head_info: http.RequestHead = http.Request.head(req)
+    accept_fields(
+        http.Request.method(req),
+        head_info.minor,
+        http.Request.header(req, "Connection"),
+        http.Request.header(req, "Upgrade"),
+        http.Request.header(req, "Sec-WebSocket-Version"),
+        http.Request.header(req, "Sec-WebSocket-Key"),
+        http.Request.header(req, "Sec-WebSocket-Protocol"),
+        options,
+    )
+}

@@ -1,0 +1,15 @@
+/// `blood_ws_bench`: repeatable microbenchmarks for `blood_websocket`, with `pkg/http`'s
+/// existing frame helpers as the in-language baseline.
+Package {
+    name: "blood_ws_bench"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    batches: [
+        Batch { name: "bench", include: ["bench/src/*.blood"] }
+    ]
+    deps: [
+        Dep { name: "blood_websocket", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

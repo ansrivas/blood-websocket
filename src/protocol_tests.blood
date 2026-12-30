@@ -1,0 +1,755 @@
+namespace blood_websocket
+
+priv const TEST_MASK: [u8; 4] = [0x37u8, 0xfau8, 0x21u8, 0x3du8]
+priv const REPLY_MASK: [u8; 4] = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+
+priv fn client_frame(fin: bool, opcode: OpCode, payload: [u8], mask: [u8; 4]) -> std.bytes.Bytes {
+    let h = FrameHeader { is_final: fin, opcode, ..FrameHeader.new() }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(payload)
+    let f = Frame.from_payload(h, move b)
+    Frame.set_mask(mut f, Option.Some(mask))
+    Frame.to_bytes(f)
+}
+
+priv fn server_frame(fin: bool, opcode: OpCode, payload: [u8]) -> std.bytes.Bytes {
+    let h = FrameHeader { is_final: fin, opcode, ..FrameHeader.new() }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(payload)
+    Frame.to_bytes(Frame.from_payload(h, move b))
+}
+
+priv fn next_msg(mut ws: WebSocket, mask: Option<[u8; 4]>) -> Message {
+    let got: Option<Message> = try { ws.poll_message(mask)? } catch { _ => Option.None }
+    match got {
+        .Some(m) => m,
+        .None => Message.Text("<none>"),
+    }
+}
+
+priv fn poll_error(mut ws: WebSocket, mask: Option<[u8; 4]>) -> Option<Error> {
+    try {
+        let _ = ws.poll_message(mask)?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+}
+
+priv fn queue_all(mut ws: WebSocket, move msg: Message, mask: Option<[u8; 4]>) -> QueueOutcome {
+    try { ws.queue(move msg, mask)? } catch { _ => QueueOutcome.WriteBufferFull { message: Message.Text("<err>") } }
+}
+
+// ===================== Message assembly =====================
+
+test "client receives the tungstenite sample sequence and queues masked pongs" {
+    let incoming: [u8] = [
+        0x89u8, 0x02u8, 0x01u8, 0x02u8,
+        0x8au8, 0x01u8, 0x03u8,
+        0x01u8, 0x07u8, 0x48u8, 0x65u8, 0x6cu8, 0x6cu8, 0x6fu8, 0x2cu8, 0x20u8,
+        0x80u8, 0x06u8, 0x57u8, 0x6fu8, 0x72u8, 0x6cu8, 0x64u8, 0x21u8,
+        0x82u8, 0x03u8, 0x01u8, 0x02u8, 0x03u8,
+    ]
+    let ws = WebSocket.new(.Client, WebSocketConfig.new())
+    ws.feed(incoming)
+    let m1 = next_msg(mut ws, Option.Some(REPLY_MASK))
+    assert m1.is_ping()
+    assert ws.has_pending_reply()
+    let m2 = next_msg(mut ws, Option.Some(REPLY_MASK))
+    assert m2.is_pong()
+    // The automatic pong for the ping was flushed before reading the second frame.
+    let out: [u8] = ws.out_view()
+    let pong = server_frame(true, .Control(.Pong), b"\x01\x02")
+    // Client pong is masked, so verify by decoding it through a server codec.
+    let sc = FrameCodec.new()
+    sc.push_in(out)
+    let decoded_opt: Option<Frame> = try { sc.next_frame(Option.None, .ServerStrict)? } catch { _ => Option.None }
+    let .Some(decoded) = decoded_opt else { assert false; return }
+    assert Frame.payload(decoded) == b"\x01\x02"
+    let m3 = next_msg(mut ws, Option.Some(REPLY_MASK))
+    match m3 {
+        Message.Text(s) => assert s == "Hello, World!",
+        _ => assert false,
+    }
+    let m4 = next_msg(mut ws, Option.Some(REPLY_MASK))
+    assert m4.is_binary()
+    assert m4.len() == 3u64
+    let _ = pong
+}
+
+test "server reassembles fragmented text and binary from masked frames" {
+    let ws = WebSocket.new(.Server, WebSocketConfig.new())
+    let f1 = client_frame(false, .Data(.Text), b"Hello, ", TEST_MASK)
+    let f2 = client_frame(true, .Data(.Continue), b"World!", TEST_MASK)
+    ws.feed(f1.view_of())
+    assert poll_error(mut ws, Option.None) is Option.None
+    assert ws.in_len() == 0u64
+    ws.feed(f2.view_of())
+    let m = next_msg(mut ws, Option.None)
+    match m {
+        Message.Text(s) => assert s == "Hello, World!",
+        _ => assert false,
+    }
+    let b1 = client_frame(false, .Data(.Binary), b"\x01\x02", TEST_MASK)
+    let b2 = client_frame(true, .Data(.Continue), b"\x03", TEST_MASK)
+    ws.feed(b1.view_of())
+    ws.feed(b2.view_of())
+    let mb = next_msg(mut ws, Option.None)
+    match mb {
+        Message.Binary(data) => assert data == std.bytes.of_str("\x01\x02\x03"),
+        _ => assert false,
+    }
+}
+
+test "size limit on fragmented text and single binary" {
+    let cfg = WebSocketConfig.new().with_max_message_size(Option.Some(10u64))
+    let ws = WebSocket.new(.Server, cfg)
+    let f1 = client_frame(false, .Data(.Text), b"Hello, ", TEST_MASK)
+    let f2 = client_frame(true, .Data(.Continue), b"World!", TEST_MASK)
+    ws.feed(f1.view_of())
+    ws.feed(f2.view_of())
+    assert poll_error(mut ws, Option.None) is Option.Some(Error.Capacity { error: CapacityError.MessageTooLong { size: 13u64, max: 10u64 } })
+
+    let cfg2 = WebSocketConfig.new().with_max_message_size(Option.Some(2u64))
+    let ws2 = WebSocket.new(.Server, cfg2)
+    let b = client_frame(true, .Data(.Binary), b"\x01\x02\x03", TEST_MASK)
+    ws2.feed(b.view_of())
+    assert poll_error(mut ws2, Option.None) is Option.Some(Error.Capacity { error: CapacityError.MessageTooLong { size: 3u64, max: 2u64 } })
+}
+
+test "fragmented text rejects invalid utf8 across fragments" {
+    let ws = WebSocket.new(.Server, WebSocketConfig.new())
+    let f1 = client_frame(false, .Data(.Text), b"ok \xe2\x82", TEST_MASK)
+    ws.feed(f1.view_of())
+    assert poll_error(mut ws, Option.None) is Option.None
+    let f2 = client_frame(true, .Data(.Continue), b"\xff", TEST_MASK)
+    ws.feed(f2.view_of())
+    assert poll_error(mut ws, Option.None) is Option.Some(Error.Utf8 { .. })
+}
+
+// ===================== Protocol violations =====================
+
+test "client rejects masked frames from server" {
+    let ws = WebSocket.new(.Client, WebSocketConfig.new())
+    let f = client_frame(true, .Data(.Text), b"hi", TEST_MASK)
+    ws.feed(f.view_of())
+    assert poll_error(mut ws, Option.Some(REPLY_MASK)) is Option.Some(Error.Protocol { error: ProtocolError.MaskedFrameFromServer })
+}
+
+test "reserved bits are rejected" {
+    let ws = WebSocket.new(.Client, WebSocketConfig.new())
+    let h = FrameHeader { is_final: true, rsv1: true, opcode: .Data(.Text), ..FrameHeader.new() }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"x")
+    let wire = Frame.to_bytes(Frame.from_payload(h, move b))
+    ws.feed(wire.view_of())
+    assert poll_error(mut ws, Option.Some(REPLY_MASK)) is Option.Some(Error.Protocol { error: ProtocolError.NonZeroReservedBits })
+}
+
+test "fragmented and oversized control frames are rejected" {
+    let ws = WebSocket.new(.Client, WebSocketConfig.new())
+    let f = server_frame(false, .Control(.Ping), b"x")
+    ws.feed(f.view_of())
+    assert poll_error(mut ws, Option.Some(REPLY_MASK)) is Option.Some(Error.Protocol { error: ProtocolError.FragmentedControlFrame })
+
+    let ws2 = WebSocket.new(.Client, WebSocketConfig.new())
+    let big: [u8] = [7u8; 126]
+    let g = server_frame(true, .Control(.Ping), big)
+    ws2.feed(g.view_of())
+    assert poll_error(mut ws2, Option.Some(REPLY_MASK)) is Option.Some(Error.Protocol { error: ProtocolError.ControlFrameTooBig })
+}
+
+test "continuation ordering violations are rejected" {
+    let ws = WebSocket.new(.Server, WebSocketConfig.new())
+    let f = client_frame(true, .Data(.Continue), b"x", TEST_MASK)
+    ws.feed(f.view_of())
+    assert poll_error(mut ws, Option.None) is Option.Some(Error.Protocol { error: ProtocolError.UnexpectedContinueFrame })
+
+    let ws2 = WebSocket.new(.Server, WebSocketConfig.new())
+    let a = client_frame(false, .Data(.Text), b"a", TEST_MASK)
+    let b = client_frame(true, .Data(.Binary), b"b", TEST_MASK)
+    ws2.feed(a.view_of())
+    ws2.feed(b.view_of())
+    assert poll_error(mut ws2, Option.None) is Option.Some(Error.Protocol { error: ProtocolError.ExpectedFragment { got: .Binary } })
+}
+
+test "one-byte close payload is a protocol error" {
+    let ws = WebSocket.new(.Server, WebSocketConfig.new())
+    let f = client_frame(true, .Control(.Close), b"\x03", TEST_MASK)
+    ws.feed(f.view_of())
+    assert poll_error(mut ws, Option.None) is Option.Some(Error.Protocol { error: ProtocolError.InvalidCloseSequence })
+}
+
+// ===================== Close handshake =====================
+
+test "server echoes peer close, then drains the reply before terminating" {
+    let ws = WebSocket.new(.Server, WebSocketConfig.new())
+    let f = client_frame(true, .Control(.Close), b"\x03\xe8bye", TEST_MASK)
+    ws.feed(f.view_of())
+    let m = next_msg(mut ws, Option.None)
+    match m {
+        Message.Close(opt) => match opt {
+            .Some(cf) => { assert cf.code == CloseCode.Normal; assert cf.reason == "bye" },
+            .None => assert false,
+        },
+        _ => assert false,
+    }
+    assert !ws.can_write()
+    assert !ws.can_read()
+    // Next poll flushes the close reply into the out buffer but must not terminate the server
+    // before the caller has drained those bytes.
+    assert poll_error(mut ws, Option.None) is Option.None
+    assert !ws.is_terminated()
+    let out: [u8] = ws.out_view()
+    let cc = FrameCodec.new()
+    cc.push_in(out)
+    let reply_opt: Option<Frame> = try { cc.next_frame(Option.None, .Client)? } catch { _ => Option.None }
+    let .Some(reply) = reply_opt else { assert false; return }
+    assert Frame.header(reply).opcode is .Control(.Close)
+    assert Frame.payload_len(reply) == 5u64
+    ws.consume_out(ws.out_len())
+    // Only after the reply is drained does the server side terminate.
+    assert poll_error(mut ws, Option.None) is Option.Some(Error.ConnectionClosed)
+    assert ws.is_terminated()
+    assert poll_error(mut ws, Option.None) is Option.Some(Error.AlreadyClosed)
+}
+
+test "disallowed received close code is replaced with protocol violation" {
+    let ws = WebSocket.new(.Server, WebSocketConfig.new())
+    // 1005 (Status) is not allowed on the wire.
+    let f = client_frame(true, .Control(.Close), b"\x03\xed", TEST_MASK)
+    ws.feed(f.view_of())
+    let m = next_msg(mut ws, Option.None)
+    match m {
+        Message.Close(opt) => match opt {
+            .Some(cf) => { assert cf.code == CloseCode.Protocol; assert cf.reason == "Protocol violation" },
+            .None => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "client close handshake completes on peer reply and EOF" {
+    let ws = WebSocket.new(.Client, WebSocketConfig.new())
+    let res = queue_all(mut ws, Message.Close(Option.Some(CloseFrame { code: .Normal, reason: "bye" })), Option.Some(REPLY_MASK))
+    assert res is QueueOutcome.Queued
+    assert !ws.can_write()
+    assert ws.can_read()
+    assert ws.out_len() > 0u64
+    ws.consume_out(ws.out_len())
+    // Server replies with close.
+    let reply = server_frame(true, .Control(.Close), b"\x03\xe8")
+    ws.feed(reply.view_of())
+    let m = next_msg(mut ws, Option.Some(REPLY_MASK))
+    assert m.is_close()
+    // Client waits for transport EOF before ConnectionClosed.
+    assert poll_error(mut ws, Option.Some(REPLY_MASK)) is Option.None
+    ws.feed_eof()
+    assert poll_error(mut ws, Option.Some(REPLY_MASK)) is Option.Some(Error.ConnectionClosed)
+}
+
+test "eof without close is a reset, eof after close is clean" {
+    let ws = WebSocket.new(.Server, WebSocketConfig.new())
+    ws.feed_eof()
+    assert poll_error(mut ws, Option.None) is Option.Some(Error.Protocol { error: ProtocolError.ResetWithoutClosingHandshake })
+    let ws2 = WebSocket.new(.Client, WebSocketConfig.new())
+    let c = server_frame(true, .Control(.Close), b"")
+    ws2.feed(c.view_of())
+    let m = next_msg(mut ws2, Option.Some(REPLY_MASK))
+    assert m.is_close()
+    ws2.feed_eof()
+    // Flush the automatic Close reply before expecting clean termination.
+    assert poll_error(mut ws2, Option.Some(REPLY_MASK)) is Option.None
+    ws2.consume_out(ws2.out_len())
+    assert poll_error(mut ws2, Option.Some(REPLY_MASK)) is Option.Some(Error.ConnectionClosed)
+}
+
+test "closed-by-us validates a disallowed peer close code" {
+    let ws = WebSocket.new(.Client, WebSocketConfig.new())
+    assert queue_all(mut ws, Message.Close(Option.None), Option.Some(REPLY_MASK)) is QueueOutcome.Queued
+    assert !ws.can_write()
+    let reply = server_frame(true, .Control(.Close), b"\x03\xed") // 1005 is not allowed on the wire.
+    ws.feed(reply.view_of())
+    let m = next_msg(mut ws, Option.Some(REPLY_MASK))
+    match m {
+        Message.Close(opt) => match opt {
+            .Some(cf) => {
+                assert cf.code == CloseCode.Protocol
+                assert cf.reason == "Protocol violation"
+            },
+            .None => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+// ===================== Sending =====================
+
+test "server queue encodes unmasked frames and client queue masks them" {
+    let srv = WebSocket.new(.Server, WebSocketConfig.new())
+    assert queue_all(mut srv, Message.text("hi"), Option.None) is QueueOutcome.Queued
+    let out: [u8] = srv.out_view()
+    assert out == b"\x81\x02hi"
+
+    let cli = WebSocket.new(.Client, WebSocketConfig.new())
+    assert queue_all(mut cli, Message.text("hi"), Option.Some(REPLY_MASK)) is QueueOutcome.Queued
+    let masked: [u8] = cli.out_view()
+    // Feed the client's masked frame into a server endpoint and verify it decodes.
+    let srv2 = WebSocket.new(.Server, WebSocketConfig.new())
+    srv2.feed(masked)
+    let m = next_msg(mut srv2, Option.None)
+    match m {
+        Message.Text(s) => assert s == "hi",
+        _ => assert false,
+    }
+}
+
+test "client queue without mask fails and server ignores a mask" {
+    let cli = WebSocket.new(.Client, WebSocketConfig.new())
+    let res: Option<QueueOutcome> = try {
+        .Some(cli.queue(Message.text("x"), Option.None)?)
+    } catch {
+        Error.Protocol { error } => { assert error is .MissingMask; Option.None },
+        _ => Option.None,
+    }
+    assert res is Option.None
+    let srv = WebSocket.new(.Server, WebSocketConfig.new())
+    assert queue_all(mut srv, Message.text("x"), Option.Some(REPLY_MASK)) is QueueOutcome.Queued
+    let out: [u8] = srv.out_view()
+    assert out == b"\x81\x01x"
+}
+
+test "write buffer full returns the message unchanged" {
+    let cfg = WebSocketConfig.new().with_max_write_buffer_size(6u64)
+    let ws = WebSocket.new(.Server, cfg)
+    // Call queue directly: a sentinel helper could mask real queue failures.
+    let outcome: QueueOutcome = ws.queue(Message.text("12345"), Option.None)?
+    match outcome {
+        QueueOutcome.WriteBufferFull { message } => {
+            assert message.is_text()
+            match message {
+                Message.Text(s) => assert s == "12345",
+                _ => assert false,
+            }
+        },
+        QueueOutcome.Queued => assert false,
+    }
+    assert ws.out_len() == 0u64
+    assert ws.can_write()
+}
+
+test "send after closing is rejected" {
+    let ws = WebSocket.new(.Server, WebSocketConfig.new())
+    assert queue_all(mut ws, Message.Close(Option.None), Option.None) is QueueOutcome.Queued
+    let res: Option<QueueOutcome> = try {
+        .Some(ws.queue(Message.text("x"), Option.None)?)
+    } catch {
+        Error.Protocol { error } => { assert error is .SendAfterClosing; Option.None },
+        _ => Option.None,
+    }
+    assert res is Option.None
+}
+
+test "ping queues a pong reply that is flushed before the next message" {
+    let ws = WebSocket.new(.Server, WebSocketConfig.new())
+    let ping = client_frame(true, .Control(.Ping), b"ab", TEST_MASK)
+    let text = client_frame(true, .Data(.Text), b"next", TEST_MASK)
+    ws.feed(ping.view_of())
+    assert next_msg(mut ws, Option.None).is_ping()
+    assert ws.has_pending_reply()
+    ws.feed(text.view_of())
+    let m = next_msg(mut ws, Option.None)
+    match m {
+        Message.Text(s) => assert s == "next",
+        _ => assert false,
+    }
+    assert !ws.has_pending_reply()
+    let out: [u8] = ws.out_view()
+    let cc = FrameCodec.new()
+    cc.push_in(out)
+    let reply_opt: Option<Frame> = try { cc.next_frame(Option.None, .Client)? } catch { _ => Option.None }
+    let .Some(reply) = reply_opt else { assert false; return }
+    assert Frame.header(reply).opcode is .Control(.Pong)
+    assert Frame.payload(reply) == b"ab"
+    assert Frame.payload_len(reply) == 2u64
+}
+
+test "unsent pong stays pending when the out buffer is capped" {
+    let cfg = WebSocketConfig.new().with_max_write_buffer_size(1u64)
+    let ws = WebSocket.new(.Server, cfg)
+    let ping = client_frame(true, .Control(.Ping), b"ab", TEST_MASK)
+    ws.feed(ping.view_of())
+    assert next_msg(mut ws, Option.None).is_ping()
+    assert ws.has_pending_reply()
+    // poll again with out cap too small for the 4-byte pong: reply remains pending.
+    let e = poll_error(mut ws, Option.None)
+    assert e is Option.None
+    assert ws.has_pending_reply()
+}
+
+// ===================== Outbound control-frame limits =====================
+
+priv fn queue_error(mut ws: WebSocket, move msg: Message, mask: Option<[u8; 4]>) -> Option<Error> {
+    try {
+        let _ = ws.queue(move msg, mask)?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+}
+
+test "outbound ping and pong reject payloads over 125 bytes" {
+    let ws = WebSocket.new(.Server, WebSocketConfig.new())
+    let ok: QueueOutcome = ws.queue(Message.Ping(std.bytes.of_str("x")), Option.None)?
+    match ok {
+        .Queued => assert ws.out_len() == 3u64,
+        .WriteBufferFull { .. } => assert false,
+    }
+    let before = ws.out_len()
+    let too_big = big_bytes(126u64)
+    assert queue_error(mut ws, Message.Ping(move too_big), Option.None) is Option.Some(Error.Protocol { error: ProtocolError.ControlFrameTooBig })
+    assert ws.out_len() == before
+    assert ws.can_write()
+
+    let ws2 = WebSocket.new(.Server, WebSocketConfig.new())
+    let ok125 = big_bytes(125u64)
+    assert queue_all(mut ws2, Message.Pong(move ok125), Option.None) is QueueOutcome.Queued
+    let ws3 = WebSocket.new(.Server, WebSocketConfig.new())
+    let pong_too_big = big_bytes(126u64)
+    assert queue_error(mut ws3, Message.Pong(move pong_too_big), Option.None) is Option.Some(Error.Protocol { error: ProtocolError.ControlFrameTooBig })
+    assert !ws3.has_pending_reply()
+    assert ws3.out_len() == 0u64
+}
+
+test "close reason length is bounded to 123 bytes with status" {
+    let ws = WebSocket.new(.Server, WebSocketConfig.new())
+    let ok_reason: str = repeat_char(123u64)
+    let ok_close = CloseFrame { code: .Normal, reason: ok_reason }
+    let ok: Result<(), Error> = try { .Ok(ws.close(Option.Some(move ok_close), Option.None)?) } catch { e => .Err(e) }
+    match ok {
+        .Ok(()) => assert ws.out_len() == 127u64, // 2 header + 2 code + 123 reason
+        .Err(_) => assert false,
+    }
+    assert !ws.can_write()
+
+    let ws2 = WebSocket.new(.Server, WebSocketConfig.new())
+    let bad_reason: str = repeat_char(124u64)
+    let bad_close = CloseFrame { code: .Normal, reason: bad_reason }
+    let bad: Result<(), Error> = try { .Ok(ws2.close(Option.Some(move bad_close), Option.None)?) } catch { e => .Err(e) }
+    match bad {
+        .Err(error) => assert error is Error.Protocol { error: ProtocolError.ControlFrameTooBig },
+        .Ok(()) => assert false,
+    }
+    assert ws2.can_write()
+    assert ws2.out_len() == 0u64
+}
+
+test "close rejects disallowed status codes before changing state" {
+    let ws = WebSocket.new(.Server, WebSocketConfig.new())
+    let bad_code = CloseFrame { code: .Status, reason: "" }
+    let r: Result<(), Error> = try { .Ok(ws.close(Option.Some(move bad_code), Option.None)?) } catch { e => .Err(e) }
+    match r {
+        .Err(error) => assert error is Error.Protocol { error: ProtocolError.InvalidCloseSequence },
+        .Ok(()) => assert false,
+    }
+    assert ws.can_write()
+    assert ws.out_len() == 0u64
+}
+
+priv fn big_bytes(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n { v.push(0x61u8) }
+    v
+}
+
+priv fn repeat_char(n: u64) -> str {
+    let out: str = ""
+    for _ in 0u64..n { out.push("b") }
+    out
+}
+
+
+test "flush_replies keeps a pending pong when the client mask is missing" {
+    let ws = WebSocket.new(.Client, WebSocketConfig.new())
+    let ping = server_frame(true, .Control(.Ping), b"ab")
+    ws.feed(ping.view_of())
+    let first = next_msg(mut ws, Option.None)
+    assert first.is_ping()
+    assert ws.has_pending_reply()
+    // Flushing without a mask fails, but must not discard the automatic pong.
+    assert poll_error(mut ws, Option.None) is Option.Some(Error.Protocol { error: ProtocolError.MissingMask })
+    assert ws.has_pending_reply()
+    assert poll_error(mut ws, Option.Some(REPLY_MASK)) is Option.None
+    assert !ws.has_pending_reply()
+    assert ws.out_len() > 0u64
+    // Decode the client pong through a server codec.
+    let sc = FrameCodec.new()
+    sc.push_in(ws.out_view())
+    let decoded: Option<Frame> = try { sc.next_frame(Option.None, .ServerStrict)? } catch { _ => Option.None }
+    let .Some(f) = decoded else { assert false; return }
+    assert Frame.header(f).opcode is .Control(.Pong)
+    assert Frame.payload(f) == b"ab"
+}
+
+test "queueing application data flushes a pending automatic pong first" {
+    let ws = WebSocket.new(.Server, WebSocketConfig.new())
+    let ping = client_frame(true, .Control(.Ping), b"pp", TEST_MASK)
+    ws.feed(ping.view_of())
+    assert next_msg(mut ws, Option.None).is_ping()
+    assert ws.has_pending_reply()
+    assert queue_all(mut ws, Message.text("hi"), Option.None) is QueueOutcome.Queued
+    assert !ws.has_pending_reply()
+    let cc = FrameCodec.new()
+    cc.push_in(ws.out_view())
+    let first: Option<Frame> = try { cc.next_frame(Option.None, .Client)? } catch { _ => Option.None }
+    let .Some(pong) = first else { assert false; return }
+    assert Frame.header(pong).opcode is .Control(.Pong)
+    assert Frame.payload(pong) == b"pp"
+    let second: Option<Frame> = try { cc.next_frame(Option.None, .Client)? } catch { _ => Option.None }
+    let .Some(text) = second else { assert false; return }
+    assert Frame.header(text).opcode is .Data(.Text)
+    assert Frame.payload(text) == b"hi"
+}
+
+test "explicit pong that can never fit the out cap returns the message" {
+    let cfg = WebSocketConfig.new().with_max_write_buffer_size(1u64)
+    let ws = WebSocket.new(.Server, cfg)
+    let outcome: QueueOutcome = ws.queue(Message.Pong(std.bytes.of_str("ab")), Option.None)?
+    match outcome {
+        QueueOutcome.WriteBufferFull { message } => match message {
+            Message.Pong(data) => assert data == std.bytes.of_str("ab"),
+            _ => assert false,
+        },
+        QueueOutcome.Queued => assert false,
+    }
+    assert !ws.has_pending_reply()
+    assert ws.can_write()
+}
+
+test "raw frames enforce wire invariants and close lifecycle" {
+    let ws = WebSocket.new(.Server, WebSocketConfig.new())
+    let masked = Frame.from_payload(
+        FrameHeader { is_final: true, opcode: .Control(.Ping), ..FrameHeader.new() },
+        std.bytes.Bytes.from_vec(b"p"),
+    )
+    Frame.set_mask(mut masked, Option.Some(TEST_MASK))
+    assert queue_all(mut ws, Message.Frame(masked), Option.None) is QueueOutcome.Queued
+    // Server strips any raw mask and emits an unmasked ping.
+    let out: [u8] = ws.out_view()
+    assert out == b"\x89\x01p"
+
+    let bad_close = Frame.from_payload(
+        FrameHeader { is_final: true, opcode: .Control(.Close), ..FrameHeader.new() },
+        std.bytes.Bytes.from_vec(b"\x03\xed"),
+    )
+    assert queue_error(mut ws, Message.Frame(bad_close), Option.None) is Option.Some(Error.Protocol { error: ProtocolError.InvalidCloseSequence })
+    assert ws.can_write()
+
+    let fragmented_ping = Frame.from_payload(
+        FrameHeader { is_final: false, opcode: .Control(.Ping), ..FrameHeader.new() },
+        std.bytes.Bytes.from_vec(b"p"),
+    )
+    assert queue_error(mut ws, Message.Frame(fragmented_ping), Option.None) is Option.Some(Error.Protocol { error: ProtocolError.FragmentedControlFrame })
+
+    ws.consume_out(ws.out_len())
+    let good_close = Frame.from_payload(
+        FrameHeader { is_final: true, opcode: .Control(.Close), ..FrameHeader.new() },
+        std.bytes.Bytes.from_vec(b"\x03\xe8"),
+    )
+    assert queue_all(mut ws, Message.Frame(good_close), Option.None) is QueueOutcome.Queued
+    assert !ws.can_write()
+    assert queue_error(mut ws, Message.text("after"), Option.None) is Option.Some(Error.Protocol { error: ProtocolError.SendAfterClosing })
+}
+
+
+test "client pending pong is not overwritten and keys are not reused" {
+    let ws = WebSocket.new(.Client, WebSocketConfig.new())
+    let ping = server_frame(true, .Control(.Ping), b"pp")
+    ws.feed(ping.view_of())
+    assert next_msg(mut ws, Option.None).is_ping()
+    assert ws.has_pending_reply()
+    // Queueing data while the automatic pong is pending returns the message; the caller must
+    // flush the pong with its own fresh key first.
+    let first_mask: [u8; 4] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    let second_mask: [u8; 4] = [0x11u8, 0x12u8, 0x13u8, 0x14u8]
+    let outcome: QueueOutcome = ws.queue(Message.text("hi"), Option.Some(first_mask))?
+    match outcome {
+        QueueOutcome.WriteBufferFull { message } => assert message.is_text(),
+        QueueOutcome.Queued => assert false,
+    }
+    assert ws.has_pending_reply()
+    assert ws.out_len() == 0u64
+    ws.flush_replies(Option.Some(first_mask))?
+    assert queue_all(mut ws, Message.text("hi"), Option.Some(second_mask)) is QueueOutcome.Queued
+    let out: [u8] = ws.out_view()
+    // Pong: 2 header + 4 mask + 2 payload = 8; text frame mask starts after its 2-byte header.
+    let pong_key: [u8; 4] = [out[2], out[3], out[4], out[5]]
+    let text_key: [u8; 4] = [out[10], out[11], out[12], out[13]]
+    assert pong_key == first_mask
+    assert text_key == second_mask
+    assert pong_key != text_key
+}
+
+test "server explicit pong flushes a pending automatic pong first" {
+    let ws = WebSocket.new(.Server, WebSocketConfig.new())
+    let ping = client_frame(true, .Control(.Ping), b"auto", TEST_MASK)
+    ws.feed(ping.view_of())
+    assert next_msg(mut ws, Option.None).is_ping()
+    assert ws.has_pending_reply()
+    assert queue_all(mut ws, Message.Pong(std.bytes.of_str("user")), Option.None) is QueueOutcome.Queued
+    let cc = FrameCodec.new()
+    cc.push_in(ws.out_view())
+    let first: Option<Frame> = try { cc.next_frame(Option.None, .Client)? } catch { _ => Option.None }
+    let .Some(a) = first else { assert false; return }
+    assert Frame.header(a).opcode is .Control(.Pong)
+    assert Frame.payload(a) == b"auto"
+    let second: Option<Frame> = try { cc.next_frame(Option.None, .Client)? } catch { _ => Option.None }
+    let .Some(b) = second else { assert false; return }
+    assert Frame.header(b).opcode is .Control(.Pong)
+    assert Frame.payload(b) == b"user"
+}
+
+test "raw outbound frames track fragmentation ordering" {
+    let ws = WebSocket.new(.Server, WebSocketConfig.new())
+    let frag = Frame.from_payload(
+        FrameHeader { is_final: false, opcode: .Data(.Text), ..FrameHeader.new() },
+        std.bytes.Bytes.from_vec(b"he"),
+    )
+    assert queue_all(mut ws, Message.Frame(frag), Option.None) is QueueOutcome.Queued
+    // Ordinary data while a fragmented raw message is open is rejected.
+    assert queue_error(mut ws, Message.text("bad"), Option.None) is Option.Some(Error.Protocol { error: ProtocolError.ExpectedFragment { got: .Text } })
+    // Starting another text fragment is rejected.
+    let frag2 = Frame.from_payload(
+        FrameHeader { is_final: false, opcode: .Data(.Text), ..FrameHeader.new() },
+        std.bytes.Bytes.from_vec(b"x"),
+    )
+    assert queue_error(mut ws, Message.Frame(frag2), Option.None) is Option.Some(Error.Protocol { error: ProtocolError.ExpectedFragment { got: .Text } })
+    // Control frame may interleave.
+    assert queue_all(mut ws, Message.Ping(std.bytes.of_str("p")), Option.None) is QueueOutcome.Queued
+    let fin = Frame.from_payload(
+        FrameHeader { is_final: true, opcode: .Data(.Continue), ..FrameHeader.new() },
+        std.bytes.Bytes.from_vec(b"llo"),
+    )
+    assert queue_all(mut ws, Message.Frame(fin), Option.None) is QueueOutcome.Queued
+    // Once closed, another continuation is unexpected and a new data message is allowed.
+    let extra = Frame.from_payload(
+        FrameHeader { is_final: true, opcode: .Data(.Continue), ..FrameHeader.new() },
+        std.bytes.Bytes.from_vec(b"!"),
+    )
+    assert queue_error(mut ws, Message.Frame(extra), Option.None) is Option.Some(Error.Protocol { error: ProtocolError.UnexpectedContinueFrame })
+    assert queue_all(mut ws, Message.text("ok"), Option.None) is QueueOutcome.Queued
+}
+
+
+test "direct close flushes pending replies or refuses before reordering" {
+    let server = WebSocket.new(.Server, WebSocketConfig.new())
+    let ping = client_frame(true, .Control(.Ping), b"p", TEST_MASK)
+    server.feed(ping.view_of())
+    assert next_msg(mut server, Option.None).is_ping()
+    assert server.has_pending_reply()
+    let closed: Result<(), Error> = try { .Ok(server.close(Option.None, Option.None)?) } catch { e => .Err(e) }
+    match closed { .Ok(()) => (), .Err(_) => assert false }
+    assert !server.can_write()
+    let cc = FrameCodec.new()
+    cc.push_in(server.out_view())
+    let first: Option<Frame> = try { cc.next_frame(Option.None, .Client)? } catch { _ => Option.None }
+    let .Some(pong) = first else { assert false; return }
+    assert Frame.header(pong).opcode is .Control(.Pong)
+    let second: Option<Frame> = try { cc.next_frame(Option.None, .Client)? } catch { _ => Option.None }
+    let .Some(close) = second else { assert false; return }
+    assert Frame.header(close).opcode is .Control(.Close)
+
+    let client = WebSocket.new(.Client, WebSocketConfig.new())
+    let sping = server_frame(true, .Control(.Ping), b"p")
+    client.feed(sping.view_of())
+    assert next_msg(mut client, Option.None).is_ping()
+    assert client.has_pending_reply()
+    let refused: Result<(), Error> = try { .Ok(client.close(Option.None, Option.Some(REPLY_MASK))?) } catch { e => .Err(e) }
+    match refused {
+        .Err(error) => assert error is Error.WriteBufferFull,
+        .Ok(()) => assert false,
+    }
+    assert client.can_write()
+    assert client.has_pending_reply()
+}
+
+test "queue close preserves the message when the out buffer is full" {
+    let cfg = WebSocketConfig.new().with_max_write_buffer_size(8u64)
+    let ws = WebSocket.new(.Server, cfg)
+    assert queue_all(mut ws, Message.text("123456"), Option.None) is QueueOutcome.Queued
+    assert ws.out_len() == 8u64
+    let outcome: QueueOutcome = ws.queue(Message.Close(Option.None), Option.None)?
+    match outcome {
+        QueueOutcome.WriteBufferFull { message } => assert message.is_close(),
+        QueueOutcome.Queued => assert false,
+    }
+    assert ws.can_write()
+    ws.consume_out(ws.out_len())
+    assert queue_all(mut ws, Message.Close(Option.None), Option.None) is QueueOutcome.Queued
+    assert !ws.can_write()
+}
+
+test "explicit pong is buffered and survives a later inbound ping" {
+    let ws = WebSocket.new(.Server, WebSocketConfig.new())
+    assert queue_all(mut ws, Message.text("x"), Option.None) is QueueOutcome.Queued
+    assert queue_all(mut ws, Message.Pong(std.bytes.of_str("user")), Option.None) is QueueOutcome.Queued
+    let ping = client_frame(true, .Control(.Ping), b"auto", TEST_MASK)
+    ws.feed(ping.view_of())
+    assert next_msg(mut ws, Option.None).is_ping()
+    assert ws.has_pending_reply()
+    assert poll_error(mut ws, Option.None) is Option.None
+    let cc = FrameCodec.new()
+    cc.push_in(ws.out_view())
+    let f1: Option<Frame> = try { cc.next_frame(Option.None, .Client)? } catch { _ => Option.None }
+    let .Some(text) = f1 else { assert false; return }
+    assert Frame.header(text).opcode is .Data(.Text)
+    let f2: Option<Frame> = try { cc.next_frame(Option.None, .Client)? } catch { _ => Option.None }
+    let .Some(p1) = f2 else { assert false; return }
+    assert Frame.header(p1).opcode is .Control(.Pong)
+    assert Frame.payload(p1) == b"user"
+    let f3: Option<Frame> = try { cc.next_frame(Option.None, .Client)? } catch { _ => Option.None }
+    let .Some(p2) = f3 else { assert false; return }
+    assert Frame.header(p2).opcode is .Control(.Pong)
+    assert Frame.payload(p2) == b"auto"
+}
+
+
+test "ping after sending close is still answered" {
+    let ws = WebSocket.new(.Server, WebSocketConfig.new())
+    let closed: Result<(), Error> = try { .Ok(ws.close(Option.None, Option.None)?) } catch { e => .Err(e) }
+    match closed { .Ok(()) => (), .Err(_) => assert false }
+    assert !ws.can_write()
+    // Close frame is queued; peer has not sent Close yet and sends a Ping.
+    let ping = client_frame(true, .Control(.Ping), b"late", TEST_MASK)
+    ws.feed(ping.view_of())
+    let m = next_msg(mut ws, Option.None)
+    assert m.is_ping()
+    assert ws.has_pending_reply()
+    assert poll_error(mut ws, Option.None) is Option.None
+    let cc = FrameCodec.new()
+    cc.push_in(ws.out_view())
+    // First frame is our Close, second is the Pong.
+    let first: Option<Frame> = try { cc.next_frame(Option.None, .Client)? } catch { _ => Option.None }
+    let .Some(a) = first else { assert false; return }
+    assert Frame.header(a).opcode is .Control(.Close)
+    let second: Option<Frame> = try { cc.next_frame(Option.None, .Client)? } catch { _ => Option.None }
+    let .Some(b) = second else { assert false; return }
+    assert Frame.header(b).opcode is .Control(.Pong)
+    assert Frame.payload(b) == b"late"
+}
+
+test "client clean EOF waits for pending close reply to drain" {
+    let ws = WebSocket.new(.Client, WebSocketConfig.new())
+    let srv_close = server_frame(true, .Control(.Close), b"\x03\xe8")
+    ws.feed(srv_close.view_of())
+    let m = next_msg(mut ws, Option.Some(REPLY_MASK))
+    assert m.is_close()
+    // The automatic Close reply is pending; EOF without draining must not terminate early.
+    ws.feed_eof()
+    assert poll_error(mut ws, Option.Some(REPLY_MASK)) is Option.None
+    assert !ws.is_terminated()
+    assert ws.out_len() > 0u64
+    ws.consume_out(ws.out_len())
+    assert poll_error(mut ws, Option.Some(REPLY_MASK)) is Option.Some(Error.ConnectionClosed)
+    assert ws.is_terminated()
+}

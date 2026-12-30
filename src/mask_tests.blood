@@ -1,0 +1,44 @@
+namespace blood_websocket
+
+test "mask matches scalar reference at every length and alignment" {
+    let mask: [u8; 4] = [0x6du8, 0xb6u8, 0xb2u8, 0x80u8]
+    let data: [u8; 16] = [
+        0xf3u8, 0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x80u8, 0x81u8, 0x82u8,
+        0xffu8, 0xfeu8, 0x00u8, 0x17u8, 0x74u8, 0xf9u8, 0x12u8, 0x03u8,
+    ]
+    for len in 0u64..=16u64 {
+        for off in 0u64..=3u64 {
+            if len < off { continue }
+            let a: [u8; 16] = data
+            let b: [u8; 16] = data
+            apply_mask(mut a[off..len], mask)
+            apply_mask_fallback(mut b[off..len], mask)
+            assert a == b
+        }
+    }
+}
+
+test "mask is an involution" {
+    let mask: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let buf: [u8; 13] = [9u8, 8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8, 0u8, 11u8, 12u8, 13u8]
+    apply_mask(mut buf[0..13], mask)
+    assert buf[0] == 8u8
+    apply_mask(mut buf[0..13], mask)
+    assert buf == [9u8, 8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8, 0u8, 11u8, 12u8, 13u8]
+}
+
+test "fused masked append matches scalar reference across size thresholds" {
+    let mask: [u8; 4] = [0x37u8, 0xfau8, 0x21u8, 0x3du8]
+    for len in [0u64, 1u64, 63u64, 127u64, 128u64, 255u64, 256u64, 257u64, 1024u64] {
+        let src: std.bytes.Bytes = std.bytes.Bytes.zeroed(len)
+        for i in 0u64..len { src.set(i, (i & 0xffu64).to_u8()) }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+        out.push_bytes(b"hdr")
+        xor_key_into(mut out, src.view_of(), mask)
+        let want: std.bytes.Bytes = std.bytes.Bytes.new()
+        want.push_bytes(b"hdr")
+        want.push_bytes(src.view_of())
+        apply_mask_fallback(mut want.slice_mut(3u64, 3u64 + len), mask)
+        assert out.view_of() == want.view_of()
+    }
+}

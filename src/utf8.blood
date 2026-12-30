@@ -1,0 +1,164 @@
+/// Streaming UTF-8 validation across fragmented WebSocket text frames (port of
+/// `tungstenite::utf8` and `StringCollector`'s incomplete-sequence handling).
+namespace blood_websocket
+
+/// One decoded UTF-8 scalar's width and the next byte offset.
+@derive(Copy, std.Eq, std.Show)
+enum Utf8Step {
+    Done { next: u64 },
+    Incomplete,
+    Invalid,
+}
+
+/// Number of bytes in a sequence that starts with `b0`, or 0 when `b0` is never valid.
+priv fn utf8_width(b0: u8) -> u64 {
+    if b0 < 0x80u8 { 1u64 }
+    else if b0 >= 0xC2u8 && b0 <= 0xDFu8 { 2u64 }
+    else if b0 >= 0xE0u8 && b0 <= 0xEFu8 { 3u64 }
+    else if b0 >= 0xF0u8 && b0 <= 0xF4u8 { 4u64 }
+    else { 0u64 }
+}
+
+/// Whether continuation byte `b` is in `0x80..=0xBF`.
+priv fn utf8_cont(b: u8) -> bool { b >= 0x80u8 && b <= 0xBFu8 }
+
+/// Whether the second byte of a multi-byte sequence is legal for its leader.
+priv fn utf8_second_ok(b0: u8, b1: u8) -> bool {
+    if !utf8_cont(b1) { return false }
+    if b0 == 0xE0u8 { return b1 >= 0xA0u8 }
+    if b0 == 0xEDu8 { return b1 <= 0x9Fu8 }
+    if b0 == 0xF0u8 { return b1 >= 0x90u8 }
+    if b0 == 0xF4u8 { return b1 <= 0x8Fu8 }
+    true
+}
+
+/// Decodes one UTF-8 sequence starting at `at` in `bytes`.
+priv fn utf8_decode_one(bytes: [u8], at: u64) -> Utf8Step {
+    let b0: u8 = bytes[at]
+    let width: u64 = utf8_width(b0)
+    if width == 0u64 { return Utf8Step.Invalid }
+    if width == 1u64 { return Utf8Step.Done { next: at + 1u64 } }
+    // Validate whatever bytes are visible so an invalid byte is rejected even when the
+    // sequence is not yet complete; only a genuinely truncated valid prefix is Incomplete.
+    if at + 1u64 >= bytes.len { return Utf8Step.Incomplete }
+    if !utf8_second_ok(b0, bytes[at + 1u64]) { return Utf8Step.Invalid }
+    if width == 2u64 { return Utf8Step.Done { next: at + 2u64 } }
+    if at + 2u64 >= bytes.len { return Utf8Step.Incomplete }
+    if !utf8_cont(bytes[at + 2u64]) { return Utf8Step.Invalid }
+    if width == 3u64 { return Utf8Step.Done { next: at + 3u64 } }
+    if at + 3u64 >= bytes.len { return Utf8Step.Incomplete }
+    if !utf8_cont(bytes[at + 3u64]) { return Utf8Step.Invalid }
+    Utf8Step.Done { next: at + 4u64 }
+}
+
+/// Streaming UTF-8 decoder: accepts bytes chunk by chunk, carries an incomplete trailing
+/// sequence across chunk boundaries, and rejects invalid bytes immediately.
+@derive(std.Eq, std.Show, Copy)
+pub struct Utf8Validator {
+    priv pending: [u8; 4] = [0u8; 4],
+    priv pending_len: u8 = 0u8,
+    priv failed: bool = false,
+}
+
+/// Fresh validator with no pending bytes.
+pub fn Utf8Validator.new() -> Utf8Validator {
+    Utf8Validator {}
+}
+
+/// Number of buffered bytes of an incomplete trailing sequence.
+pub fn Utf8Validator.pending_len(v: Utf8Validator) -> u64 { v.pending_len.to_u64() }
+
+/// Whether any invalid byte has been observed.
+pub fn Utf8Validator.failed(v: Utf8Validator) -> bool { v.failed }
+
+/// Whether the stream so far is valid and ends on a scalar boundary.
+pub fn Utf8Validator.is_complete(v: Utf8Validator) -> bool {
+    !v.failed && v.pending_len == 0u8
+}
+
+/// Tries to finish the buffered partial sequence with bytes from `tail` starting at `from`.
+/// Returns `.Done { next }` once a scalar completes, `.Incomplete` if still short, or
+/// `.Invalid` for an illegal continuation.
+priv fn utf8_complete_pending(mut v: Utf8Validator, tail: [u8], from: u64) -> Utf8Step {
+    let at: u64 = from
+    while v.pending_len > 0u8 && v.pending_len < 4u8 && at < tail.len {
+        let idx: u64 = v.pending_len.to_u64()
+        if idx == 1u64 && !utf8_second_ok(v.pending[0], tail[at]) { return Utf8Step.Invalid }
+        if idx >= 2u64 && !utf8_cont(tail[at]) { return Utf8Step.Invalid }
+        v.pending[idx] = tail[at]
+        v.pending_len += 1u8
+        at += 1u64
+        let width: u64 = utf8_width(v.pending[0])
+        if v.pending_len.to_u64() == width {
+            v.pending_len = 0u8
+            return Utf8Step.Done { next: at }
+        }
+    }
+    if v.pending_len == 0u8 { Utf8Step.Done { next: at } } else { Utf8Step.Incomplete }
+}
+
+/// Feeds `tail` into the validator. Returns `false` if the stream is (or becomes) invalid
+/// UTF-8; an invalid validator stays invalid.
+pub fn Utf8Validator.extend(mut v: Utf8Validator, tail: [u8]) -> bool {
+    if v.failed { return false }
+    // Fast path: a complete valid chunk with no pending tail needs no scalar scan.
+    // Incomplete-but-valid trailing scalars make `is_valid_utf8` false and fall through.
+    if v.pending_len == 0u8 && tail.len >= 32u64 && std.bytes.is_valid_utf8(tail) { return true }
+    let at: u64 = 0u64
+    if v.pending_len > 0u8 {
+        match utf8_complete_pending(mut v, tail, at) {
+            Utf8Step.Done { next } => { at = next }
+            Utf8Step.Incomplete => { return true }
+            Utf8Step.Invalid => { v.failed = true; return false }
+        }
+    }
+    while at < tail.len {
+        match utf8_decode_one(tail, at) {
+            Utf8Step.Done { next } => { at = next }
+            Utf8Step.Incomplete => {
+                let k: u64 = 0u64
+                while at + k < tail.len {
+                    v.pending[k] = tail[at + k]
+                    k += 1u64
+                }
+                v.pending_len = k.to_u8()
+                return true
+            }
+            Utf8Step.Invalid => { v.failed = true; return false }
+        }
+    }
+    true
+}
+
+/// Builder that validates a stream of text chunks while appending raw bytes.
+pub struct Utf8ChunkCollector {
+    priv bytes: std.bytes.Bytes,
+    priv validator: Utf8Validator,
+}
+
+/// Empty collector.
+pub fn Utf8ChunkCollector.new() -> Utf8ChunkCollector {
+    Utf8ChunkCollector { bytes: std.bytes.Bytes.new(), validator: Utf8Validator.new() }
+}
+
+/// Current byte length (complete scalars plus any incomplete tail).
+pub fn Utf8ChunkCollector.len(c: Utf8ChunkCollector) -> u64 { c.bytes.len() }
+
+/// Appends `tail`, validating incrementally; `false` on invalid UTF-8.
+pub fn Utf8ChunkCollector.extend(mut c: Utf8ChunkCollector, tail: [u8]) -> bool {
+    if !c.validator.extend(tail) { return false }
+    c.bytes.push_bytes(tail)
+    true
+}
+
+/// Whether the collected bytes end on a scalar boundary with no invalid input.
+pub fn Utf8ChunkCollector.is_complete(c: Utf8ChunkCollector) -> bool {
+    c.validator.is_complete()
+}
+
+/// Consumes the collector into an owned `str`, or returns `None` on invalid/incomplete input.
+pub fn Utf8ChunkCollector.into_str(move c: Utf8ChunkCollector) -> Option<str> {
+    if !c.validator.is_complete() { return Option.None }
+    let s: Option<str> = try { .Some(c.bytes.into_str()?) } catch { std.Malformed { .. } => .None }
+    s
+}

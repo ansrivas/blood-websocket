@@ -1,0 +1,207 @@
+/// Incremental WebSocket frame codec (port of `tungstenite::protocol::frame::FrameCodec`).
+///
+/// Sans-I/O: callers push received bytes with [[FrameCodec.push_in]], request complete
+/// frames with [[FrameCodec.next_frame]], and queue outbound frames with
+/// [[FrameCodec.buffer_frame]] before draining [[FrameCodec.out_view]].
+namespace blood_websocket
+
+/// Masking rules for [[FrameCodec.next_frame]].
+@derive(Copy, std.Eq, std.Show)
+pub enum MaskPolicy {
+    /// Server role: client frames must be masked (RFC 6455 §5.1) and are unmasked on read.
+    ServerStrict,
+    /// Server role accepting unmasked client frames (interop escape hatch).
+    ServerAcceptUnmasked,
+    /// Client role: leave masking intact so the protocol layer rejects masked server frames.
+    Client,
+}
+
+/// A header already parsed while waiting for its payload bytes.
+@derive(Copy, std.Eq)
+priv struct PendingHeader {
+    priv header: FrameHeader,
+    priv length: u64,
+}
+
+/// Byte buffers and incremental state for reading and writing WebSocket frames.
+pub struct FrameCodec {
+    priv in_buffer: std.bytes.Bytes,
+    /// Cursor into `in_buffer`; consumed bytes before it are skipped without memmoving.
+    priv head: u64,
+    priv pending: Option<PendingHeader>,
+    priv out_buffer: std.bytes.Bytes,
+    priv max_out_buffer_len: u64,
+    priv max_in_chunk: u64,
+}
+
+/// Default incoming chunk hint kept for parity with tungstenite's `read_buffer_size`.
+pub fn FrameCodec.new() -> FrameCodec {
+    FrameCodec {
+        in_buffer: std.bytes.Bytes.with_capacity(4096u64),
+        head: 0u64,
+        pending: Option.None,
+        out_buffer: std.bytes.Bytes.new(),
+        max_out_buffer_len: std.u64.MAX,
+        max_in_chunk: 4096u64,
+    }
+}
+
+/// Creates a codec primed with bytes already read after the handshake.
+pub fn FrameCodec.from_partially_read(move part: std.bytes.Bytes) -> FrameCodec {
+    FrameCodec {
+        in_buffer: move part,
+        head: 0u64,
+        pending: Option.None,
+        out_buffer: std.bytes.Bytes.new(),
+        max_out_buffer_len: std.u64.MAX,
+        max_in_chunk: 4096u64,
+    }
+}
+
+/// Sets the outgoing buffer cap; `buffer_frame` refuses frames that would exceed it.
+pub fn FrameCodec.set_max_out_buffer_len(mut c: FrameCodec, max: u64) {
+    c.max_out_buffer_len = max
+}
+
+/// Maximum bytes a single `recv` should add in the live shell (hint only).
+pub fn FrameCodec.max_in_chunk(c: FrameCodec) -> u64 { c.max_in_chunk }
+
+/// Appends received bytes to the codec's incoming buffer.
+pub fn FrameCodec.push_in(mut c: FrameCodec, bytes: [u8]) {
+    if bytes.len > 0u64 { c.in_buffer.push_bytes(bytes) }
+}
+
+/// Number of unread incoming bytes still buffered.
+pub fn FrameCodec.in_len(c: FrameCodec) -> u64 {
+    c.in_buffer.len() - c.head
+}
+
+/// Bytes queued for the transport.
+pub fn FrameCodec.out_view(c: FrameCodec) -> [u8] from { c } { c.out_buffer.view_of() }
+
+/// Number of queued outgoing bytes.
+pub fn FrameCodec.out_len(c: FrameCodec) -> u64 { c.out_buffer.len() }
+
+/// Drops `n` already-written bytes from the front of the outgoing buffer.
+pub fn FrameCodec.consume_out(mut c: FrameCodec, n: u64) {
+    if n >= c.out_buffer.len() { c.out_buffer.clear() } else if n > 0u64 { c.out_buffer.consume(n) }
+}
+
+/// Drops all queued outgoing bytes (e.g. after a fatal write error).
+pub fn FrameCodec.clear_out(mut c: FrameCodec) {
+    c.out_buffer.clear()
+}
+
+/// Whether `c` has a parsed header awaiting payload bytes.
+pub fn FrameCodec.has_pending_header(c: FrameCodec) -> bool {
+    c.pending is Option.Some(_)
+}
+
+/// Drops the consumed input prefix once it is fully drained or dominates the buffer.
+priv fn FrameCodec.compact_in(mut c: FrameCodec) {
+    let len: u64 = c.in_buffer.len()
+    if c.head >= len {
+        c.in_buffer.clear()
+        c.head = 0u64
+    } else if c.head >= 65_536u64 && c.head * 2u64 >= len {
+        c.in_buffer.consume(c.head)
+        c.head = 0u64
+    }
+}
+
+/// Reads one complete frame from buffered input.
+///
+/// Returns `None` when more bytes are needed. `max_size` bounds the frame payload (including
+/// control frames); `policy` selects server unmasking/enforcement or client pass-through.
+pub fn FrameCodec.next_frame(mut c: FrameCodec, max_size: Option<u64>, policy: MaskPolicy) -> Option<Frame> fails { Error } {
+    let unmask: bool = !(policy is MaskPolicy.Client)
+    let accept_unmasked: bool = policy is MaskPolicy.ServerAcceptUnmasked
+    let limit: u64 = match max_size {
+        .Some(m) => m,
+        .None => std.u64.MAX,
+    }
+    if c.pending is Option.None {
+        let view: [u8] = c.in_buffer.view_range(c.head, c.in_buffer.len())
+        let parsed: Option<ParsedHeader> = FrameHeader.parse(view)?
+        let .Some(p) = parsed else {
+            return Option.None
+        }
+        if p.length > limit {
+            fail capacity_too_long(p.length, limit)
+        }
+        c.head += p.consumed
+        c.pending = Option.Some(PendingHeader { header: p.header, length: p.length })
+    }
+    let .Some(ph) = c.pending else {
+        return Option.None
+    }
+    if c.in_len() < ph.length {
+        return Option.None
+    }
+    let header: FrameHeader = ph.header
+    if unmask {
+        match header.mask {
+            .Some(key) => {
+                // Fused unmask+extract: read masked payload once, XOR into owned bytes, and
+                // advance the input cursor (no header memmove, retains in_buffer capacity).
+                let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ph.length)
+                xor_key_into(mut payload, c.in_buffer.view_range(c.head, c.head + ph.length), key)
+                c.head += ph.length
+                c.pending = Option.None
+                let cleared: FrameHeader = FrameHeader { mask: Option.None, ..header }
+                c.compact_in()
+                return Option.Some(Frame { header: cleared, payload })
+            },
+            .None => {
+                if !accept_unmasked {
+                    fail protocol_error(.UnmaskedFrameFromClient)
+                }
+            },
+        }
+    }
+    let payload: std.bytes.Bytes = if c.in_len() == ph.length {
+        // The frame payload is all that remains: shift off the header and move the buffer
+        // instead of allocating and copying the payload.
+        if c.head > 0u64 {
+            c.in_buffer.consume(c.head)
+            c.head = 0u64
+        }
+        let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+        std.mem.replace(mut c.in_buffer, move empty)
+    } else {
+        let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ph.length)
+        body.push_bytes(c.in_buffer.view_range(c.head, c.head + ph.length))
+        c.head += ph.length
+        move body
+    }
+    c.pending = Option.None
+    c.compact_in()
+    Option.Some(Frame { header, payload })
+}
+
+/// Whether `needed` more outgoing bytes fit under the configured cap.
+pub fn FrameCodec.capacity_ok(c: FrameCodec, needed: u64) -> bool {
+    needed <= c.max_out_buffer_len && c.out_buffer.len() <= c.max_out_buffer_len - needed
+}
+
+/// Serializes `frame` into the outgoing buffer; returns `false` without modifying the
+/// buffer when the configured cap would be exceeded.
+pub fn FrameCodec.buffer_frame(mut c: FrameCodec, frame: Frame) -> bool {
+    let needed: u64 = Frame.len(frame)
+    if !FrameCodec.capacity_ok(c, needed) {
+        return false
+    }
+    Frame.format_into(mut c.out_buffer, frame)
+    true
+}
+
+/// Writes a pre-encoded frame header + payload into the outgoing buffer without a cap check.
+/// Used for tests and by the session layer after it has made room.
+pub fn FrameCodec.buffer_frame_forced(mut c: FrameCodec, frame: Frame) {
+    Frame.format_into(mut c.out_buffer, frame)
+}
+
+/// Encodes `header` + `payload` directly into the outgoing buffer (no cap check).
+pub fn FrameCodec.encode_frame(mut c: FrameCodec, header: FrameHeader, payload: [u8]) {
+    encode_frame_into(mut c.out_buffer, header, payload)
+}

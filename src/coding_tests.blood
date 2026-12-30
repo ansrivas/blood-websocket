@@ -1,0 +1,61 @@
+namespace blood_websocket
+
+// ===================== Opcodes =====================
+
+test "opcode round-trips every low nibble" {
+    for b in 0u8..=15u8 {
+        let code = OpCode.from_u8(b)
+        assert OpCode.to_u8(code) == b
+    }
+}
+
+test "known opcodes map to RFC 6455 bytes" {
+    assert OpCode.to_u8(.Data(.Continue)) == 0x0u8
+    assert OpCode.to_u8(.Data(.Text)) == 0x1u8
+    assert OpCode.to_u8(.Data(.Binary)) == 0x2u8
+    assert OpCode.to_u8(.Control(.Close)) == 0x8u8
+    assert OpCode.to_u8(.Control(.Ping)) == 0x9u8
+    assert OpCode.to_u8(.Control(.Pong)) == 0xau8
+}
+
+test "reserved opcodes are flagged" {
+    assert OpCode.is_reserved(.Data(.Reserved(3u8)))
+    assert OpCode.is_reserved(.Control(.Reserved(11u8)))
+    assert !OpCode.is_reserved(.Data(.Text))
+    assert !OpCode.is_reserved(.Control(.Ping))
+    assert OpCode.is_control(.Control(.Close))
+    assert !OpCode.is_control(.Data(.Binary))
+}
+
+// ===================== Close codes =====================
+
+test "close code 1014 is IANA-registered and allowed" {
+    let c = CloseCode.from_u16(1014u16)
+    assert c is CloseCode.Iana(1014u16)
+    assert c.is_allowed()
+    assert CloseCode.to_u16(c) == 1014u16
+}
+
+test "forbidden close codes are rejected by is_allowed" {
+    for code in [1004u16, 1005u16, 1006u16, 1015u16, 1016u16, 2999u16, 5000u16] {
+        assert !CloseCode.from_u16(code).is_allowed()
+    }
+    for code in [1000u16, 1001u16, 1002u16, 1003u16, 1007u16, 1012u16, 1013u16, 3000u16, 4999u16] {
+        assert CloseCode.from_u16(code).is_allowed()
+    }
+}
+
+test "named close codes round-trip to their wire values" {
+    assert CloseCode.to_u16(.Normal) == 1000u16
+    assert CloseCode.to_u16(.Away) == 1001u16
+    assert CloseCode.to_u16(.Protocol) == 1002u16
+    assert CloseCode.to_u16(.Unsupported) == 1003u16
+    assert CloseCode.to_u16(.Invalid) == 1007u16
+    assert CloseCode.to_u16(.Policy) == 1008u16
+    assert CloseCode.to_u16(.Size) == 1009u16
+    assert CloseCode.to_u16(.Extension) == 1010u16
+    assert CloseCode.to_u16(.Error) == 1011u16
+    assert CloseCode.to_u16(.Restart) == 1012u16
+    assert CloseCode.to_u16(.Again) == 1013u16
+    assert CloseCode.from_u16(1008u16) is CloseCode.Policy
+}

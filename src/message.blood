@@ -1,0 +1,158 @@
+/// WebSocket messages and fragmented-message reassembly (port of `tungstenite::protocol::message`).
+namespace blood_websocket
+
+/// Whether an incomplete message collects text or binary data.
+@derive(Copy, std.Eq, std.Show)
+pub enum MessageType {
+    Text,
+    Binary,
+}
+
+/// Value of one completed WebSocket message.
+/// `Frame` exists for writing raw frames, matching tungstenite; reads never yield it.
+pub enum Message {
+    Text(str),
+    Binary(Vec<u8>),
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
+    Close(Option<CloseFrame>),
+    Frame(Frame),
+}
+
+/// Builds a text message.
+pub fn Message.text(move s: str) -> Message { Message.Text(s) }
+
+/// Builds a binary message.
+pub fn Message.binary(move data: Vec<u8>) -> Message { Message.Binary(data) }
+
+/// Whether this is a text message.
+pub fn Message.is_text(m: Message) -> bool { m is Message.Text(_) }
+
+/// Whether this is a binary message.
+pub fn Message.is_binary(m: Message) -> bool { m is Message.Binary(_) }
+
+/// Whether this is a ping message.
+pub fn Message.is_ping(m: Message) -> bool { m is Message.Ping(_) }
+
+/// Whether this is a pong message.
+pub fn Message.is_pong(m: Message) -> bool { m is Message.Pong(_) }
+
+/// Whether this is a close message.
+pub fn Message.is_close(m: Message) -> bool { m is Message.Close(_) }
+
+/// Payload length of the message (close reason length for Close; frame length for Frame).
+pub fn Message.len(m: Message) -> u64 {
+    match m {
+        Message.Text(s) => s.len,
+        Message.Binary(data) => data.len(),
+        Message.Ping(data) => data.len(),
+        Message.Pong(data) => data.len(),
+        Message.Close(opt) => match opt {
+            .Some(frame) => frame.reason.len,
+            .None => 0u64,
+        },
+        Message.Frame(f) => Frame.len(f),
+    }
+}
+
+/// Whether the message carries no content.
+pub fn Message.is_empty(m: Message) -> bool { Message.len(m) == 0u64 }
+
+/// Consumes the message into its raw payload bytes.
+pub fn Message.into_data(move m: Message) -> Vec<u8> {
+    match move m {
+        Message.Text(s) => std.bytes.of_str(s),
+        Message.Binary(data) => data,
+        Message.Ping(data) => data,
+        Message.Pong(data) => data,
+        Message.Close(opt) => match move opt {
+            .Some(frame) => std.bytes.of_str(frame.reason),
+            .None => Vec.new<u8>(),
+        },
+        Message.Frame(f) => Frame.into_payload(move f).into_vec(),
+    }
+}
+
+/// Consumes the message into text, validating binary/control payloads as UTF-8.
+pub fn Message.into_text(move m: Message) -> str fails { Error } {
+    match move m {
+        Message.Text(s) => s,
+        Message.Binary(data) => utf8_vec(data)?,
+        Message.Ping(data) => utf8_vec(data)?,
+        Message.Pong(data) => utf8_vec(data)?,
+        Message.Close(opt) => match move opt {
+            .Some(frame) => frame.reason,
+            .None => "",
+        },
+        Message.Frame(f) => {
+            let payload: std.bytes.Bytes = Frame.into_payload(move f)
+            try {
+                payload.into_str()?
+            } catch {
+                std.Malformed { at } => fail Error.Utf8 { at },
+            }
+        },
+    }
+}
+
+priv fn utf8_vec(data: Vec<u8>) -> str fails { Error } {
+    try {
+        std.text.from_utf8(data)?
+    } catch {
+        std.Malformed { at } => fail Error.Utf8 { at },
+    }
+}
+
+/// Partially reassembled fragmented message.
+pub struct IncompleteMessage {
+    priv kind: MessageType,
+    priv data: std.bytes.Bytes,
+    priv validator: Utf8Validator,
+}
+
+/// Fresh empty collector for `kind`.
+pub fn IncompleteMessage.new(kind: MessageType) -> IncompleteMessage {
+    IncompleteMessage { kind, data: std.bytes.Bytes.new(), validator: Utf8Validator.new() }
+}
+
+/// Bytes collected so far.
+pub fn IncompleteMessage.len(m: IncompleteMessage) -> u64 { m.data.len() }
+
+/// Appends a fragment, enforcing `size_limit` (if set) and streaming UTF-8 validity for text.
+pub fn IncompleteMessage.extend(mut m: IncompleteMessage, tail: [u8], size_limit: Option<u64>) -> () fails { Error } {
+    let max_size: u64 = match size_limit {
+        .Some(max) => max,
+        .None => std.u64.MAX,
+    }
+    let my_size: u64 = m.data.len()
+    let portion: u64 = tail.len
+    if my_size > max_size || portion > max_size - my_size {
+        let size: u64 = if my_size > max_size { my_size } else { my_size + portion }
+        fail capacity_too_long(size, max_size)
+    }
+    if m.kind is MessageType.Text && !m.validator.extend(tail) {
+        fail Error.Utf8 { at: my_size }
+    }
+    m.data.push_bytes(tail)
+}
+
+/// Finishes the fragmented message, failing on incomplete UTF-8 or size overflow.
+pub fn IncompleteMessage.complete(move m: IncompleteMessage) -> Message fails { Error } {
+    match m.kind {
+        MessageType.Binary => {
+            let data: Vec<u8> = m.data.into_vec()
+            Message.Binary(move data)
+        },
+        MessageType.Text => {
+            if !m.validator.is_complete() {
+                fail Error.Utf8 { at: m.data.len() }
+            }
+            let text: str = try {
+                m.data.into_str()?
+            } catch {
+                std.Malformed { at } => fail Error.Utf8 { at },
+            }
+            Message.Text(text)
+        },
+    }
+}

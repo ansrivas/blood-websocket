@@ -1,0 +1,400 @@
+/// Shared poller-driven echo loop for upgraded WebSocket sessions.
+///
+/// `pkg/http` detaches upgraded descriptors from its reactor poller, so one dedicated poller
+/// thread owns a single `std.sys.Poller` for every session (plus a wake token for new upgrades
+/// and shutdown). `Exchange.on_upgrade` only enqueues the connection and wakes the poller; it
+/// never blocks the HTTP reactor.
+namespace blood_ws_echo
+
+/// Bound on queued outbound bytes per session; slow readers are dropped at this limit.
+pub const SESSION_MAX_OUT: u64 = 16_777_216u64
+/// Example message cap (1 MiB) so a single connection cannot pin unbounded memory.
+pub const EXAMPLE_MAX_MESSAGE: u64 = 1_048_576u64
+/// How long a closing connection may keep draining a blocked Close reply/ack before drop.
+priv const DRAIN_DEADLINE_MS: u64 = 5_000u64
+/// Per-session message batch per poll turn; more messages resurface immediately without poll.
+priv const SESSION_BATCH: u64 = 256u64
+/// Flush queued echoes once this many bytes accumulate (keeps output batched yet bounded).
+priv const FLUSH_WATER_BYTES: u64 = 262_144u64
+/// Poller token reserved for the wake cell (fd tokens are small positive numbers).
+priv const WAKE_TOKEN_RAW: u64 = 9_223_372_036_854_775_808u64
+/// Bound on poller wait slices so deadlines/stop are checked even without events.
+priv const POLL_SLICE_NS: u64 = 100_000_000u64
+
+/// Connections waiting to be added to the poller.
+pub struct Inbox {
+    priv pending: Vec<blood_websocket.ServerConnection>,
+}
+
+/// Empty inbox.
+pub fn Inbox.new() -> Inbox {
+    Inbox { pending: Vec.new<blood_websocket.ServerConnection>() }
+}
+
+/// One registered session in the poller loop.
+priv struct Session {
+    priv conn: blood_websocket.ServerConnection,
+    priv bits: u8,
+    priv drain_deadline_ms: u64 = 0u64,
+}
+
+/// Updated per-session state after servicing one poll event.
+@derive(Copy)
+priv struct Served {
+    priv bits: u8,
+    priv deadline_ms: u64,
+    priv alive: bool,
+    priv more: bool,
+}
+
+/// Arguments owned by the dedicated poller thread.
+priv struct PollerArg {
+    priv poll: std.sys.Poller,
+    priv inbox: std.sync.Shared<std.sync.Mutex<Inbox>>,
+    priv stop: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+priv fn stop_requested(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop, |flag: std.sync.Atomic<bool>| flag.load(std.sync.Ordering.Acquire))
+}
+
+priv fn now_ms() -> u64 {
+    std.perf.now_ns() / 1_000_000u64
+}
+
+/// Takes every pending connection from the inbox.
+priv fn take_pending(inbox: std.sync.Shared<std.sync.Mutex<Inbox>>) -> Vec<blood_websocket.ServerConnection> {
+    std.sync.Shared.with_mutex(inbox, |mut i: Inbox| -> Vec<blood_websocket.ServerConnection> {
+        let empty: Vec<blood_websocket.ServerConnection> = Vec.new<blood_websocket.ServerConnection>()
+        std.mem.replace(mut i.pending, move empty)
+    })
+}
+
+/// Poller interest for `bits`: bit 0 readable, bit 1 writable.
+priv fn interest_for(bits: u8) -> std.sys.Interest {
+    if (bits & 3u8) == 3u8 {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if (bits & 2u8) != 0u8 {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+}
+
+priv fn fd_token(fd: i32) -> std.sys.Token {
+    std.sys.Token { raw: fd.to_u64() }
+}
+
+/// Registers a new session's descriptor as readable.
+priv fn register_session(mut poll: std.sys.Poller, fd: i32) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.register(mut poll, fd, fd_token(fd), std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Changes readiness interest; returns false when the descriptor can no longer be watched.
+priv fn update_interest(mut poll: std.sys.Poller, fd: i32, bits: u8) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.modify(mut poll, fd, fd_token(fd), interest_for(bits))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Deregisters and closes a session.
+priv fn drop_session(mut poll: std.sys.Poller, move s: Session) needs { std.sys.Net, std.sys.Poll } {
+    let Session { conn, bits: _, drain_deadline_ms: _ } = move s
+    let fd: i32 = conn.fd()
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    conn.close_transport()
+}
+
+priv fn find_session(sessions: Vec<Session>, fd: i32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < sessions.len() {
+        if sessions[i].conn.fd() == fd { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+/// Queues echo output for a decoded message without flushing; `false` means close/drop.
+priv fn queue_echo(mut conn: blood_websocket.ServerConnection, move message: blood_websocket.Message) -> bool {
+    match move message {
+        blood_websocket.Message.Text(s) => match conn.queue_message(blood_websocket.Message.Text(s)) {
+            blood_websocket.QueueFlow.Queued => true,
+            blood_websocket.QueueFlow.Full { .. }
+            | blood_websocket.QueueFlow.Closed
+            | blood_websocket.QueueFlow.Failed { .. } => false,
+        },
+        blood_websocket.Message.Binary(data) => match conn.queue_message(blood_websocket.Message.Binary(data)) {
+            blood_websocket.QueueFlow.Queued => true,
+            blood_websocket.QueueFlow.Full { .. }
+            | blood_websocket.QueueFlow.Closed
+            | blood_websocket.QueueFlow.Failed { .. } => false,
+        },
+        blood_websocket.Message.Ping(_) => true,
+        blood_websocket.Message.Pong(_) => true,
+        blood_websocket.Message.Close(_) => true,
+        blood_websocket.Message.Frame(_) => true,
+    }
+}
+
+/// Services one session for up to `SESSION_BATCH` messages, queues echoes, flushes once on
+/// every exit path, and updates poller interest. `more` means buffered messages remain.
+priv fn service_conn(
+    mut conn: blood_websocket.ServerConnection,
+    mut poll: std.sys.Poller,
+    fd: i32,
+    bits: u8,
+    deadline_ms: u64,
+) -> Served needs { std.sys.Net, std.sys.Poll } {
+    let new_bits: u8 = bits
+    let new_deadline: u64 = deadline_ms
+    let died: bool = false
+    let more: bool = false
+    let processed: u64 = 0u64
+    while processed < SESSION_BATCH {
+        match conn.read_message_deferred() {
+            blood_websocket.ReadFlow.Message { message } => {
+                processed += 1u64
+                if !queue_echo(mut conn, move message) {
+                    died = true
+                    break
+                }
+                // Bound memory/latency while still batching many echoes per send.
+                if conn.out_len() >= FLUSH_WATER_BYTES {
+                    match conn.pump_out() {
+                        blood_websocket.OutFlow.Failed { .. } | blood_websocket.OutFlow.Ended => {
+                            died = true
+                            break
+                        },
+                        blood_websocket.OutFlow.Drained | blood_websocket.OutFlow.Pending => (),
+                    }
+                }
+                if conn.buffered_len() == 0u64 { break }
+            },
+            blood_websocket.ReadFlow.Blocked => break,
+            blood_websocket.ReadFlow.Closed | blood_websocket.ReadFlow.Failed { .. } => {
+                died = true
+                break
+            },
+        }
+    }
+    if !died && processed == SESSION_BATCH && conn.buffered_len() > 0u64 {
+        more = true
+    }
+    // Flush on every exit path (one message or a full batch, Blocked, Full, Closed, error).
+    match conn.pump_out() {
+        blood_websocket.OutFlow.Failed { .. } | blood_websocket.OutFlow.Ended => died = true,
+        blood_websocket.OutFlow.Drained | blood_websocket.OutFlow.Pending => (),
+    }
+    if died { return Served { bits: new_bits, deadline_ms: new_deadline, alive: false, more: false } }
+    if conn.needs_drain() {
+        let now: u64 = now_ms()
+        if new_deadline == 0u64 { new_deadline = now + DRAIN_DEADLINE_MS }
+        if now >= new_deadline {
+            return Served { bits: new_bits, deadline_ms: new_deadline, alive: false, more: false }
+        }
+    } else {
+        new_deadline = 0u64
+    }
+    let want_read: bool = conn.wants_read()
+    let want_write: bool = conn.wants_write()
+    if !want_read && !want_write {
+        return Served { bits: new_bits, deadline_ms: new_deadline, alive: false, more: false }
+    }
+    let desired: u8 = (if want_read { 1u8 } else { 0u8 }) | (if want_write { 2u8 } else { 0u8 })
+    if desired != new_bits {
+        if !update_interest(mut poll, fd, desired) {
+            return Served { bits: new_bits, deadline_ms: new_deadline, alive: false, more: false }
+        }
+        new_bits = desired
+    }
+    Served { bits: new_bits, deadline_ms: new_deadline, alive: true, more }
+}
+
+/// Removes and drops the session at `idx`.
+priv fn drop_session_at(mut sessions: Vec<Session>, mut poll: std.sys.Poller, idx: u64) needs { std.sys.Net, std.sys.Poll } {
+    let popped: Option<Session> = try {
+        .Some(sessions.swap_remove(idx)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+    match move popped {
+        .Some(sess) => drop_session(mut poll, move sess),
+        .None => (),
+    }
+}
+
+/// Dedicated poller thread: adds inbox connections, drives ready sessions, expires drains.
+priv fn poller_main(move arg: PollerArg) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let PollerArg { poll, inbox, stop } = move arg
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let sessions: Vec<Session> = Vec.new<Session>()
+    let buffered_pending: bool = false
+    let drain_active: bool = false
+    while true {
+        if stop_requested(stop) { break }
+        let poll_ns: u64 = POLL_SLICE_NS
+        events.clear()
+        // Block indefinitely while fully idle; only drains need periodic wakeups, and buffered
+        // frames are rescanned without waiting.
+        let wait_ns: Option<u64> = if buffered_pending {
+            Option.Some(0u64)
+        } else if drain_active {
+            Option.Some(poll_ns)
+        } else {
+            Option.None
+        }
+        // Remember whether a buffered scan is due so clearing the flag for event handling
+        // cannot strand frames that were already buffered (e.g. 65th message of a batch).
+        let scan_due: bool = buffered_pending
+        buffered_pending = false
+        let waited: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Poll.wait(mut poll, mut events, wait_ns)?)
+        } catch {
+            e => .Err(e),
+        }
+        let wake_seen: bool = false
+        let more_after: bool = false
+        match waited {
+            .Ok(_) => {
+                for i in 0u64..events.len() {
+                    let raw: u64 = events[i].token.raw
+                    if raw == WAKE_TOKEN_RAW {
+                        wake_seen = true
+                        continue
+                    }
+                    let fd: i32 = raw.to_i32()
+                    let found: Option<u64> = find_session(sessions, fd)
+                    let .Some(idx) = found else { continue }
+                    let served: Served = service_conn(
+                        mut sessions[idx].conn,
+                        mut poll,
+                        fd,
+                        sessions[idx].bits,
+                        sessions[idx].drain_deadline_ms,
+                    )
+                    sessions[idx].bits = served.bits
+                    sessions[idx].drain_deadline_ms = served.deadline_ms
+                    if served.deadline_ms != 0u64 { drain_active = true }
+                    if !served.alive {
+                        drop_session_at(mut sessions, mut poll, idx)
+                    } else if served.more {
+                        more_after = true
+                    }
+                }
+            },
+            .Err(error) => {
+                // EINTR is transient; for other wait errors back off instead of spinning while
+                // retrying, keeping the poller alive so the inbox is never orphaned.
+                if !error.kind.is_interrupted() {
+                    std.sys.Clock.sleep(std.time.millis(2i64))
+                }
+            },
+        }
+        // Admit upgrades only after their wake event; avoids locking an empty inbox per message.
+        if wake_seen {
+            let incoming: Vec<blood_websocket.ServerConnection> = take_pending(inbox)
+            for conn in move incoming {
+                let fd: i32 = conn.fd()
+                if register_session(mut poll, fd) {
+                    sessions.push(Session { conn: move conn, bits: 1u8, drain_deadline_ms: 0u64 })
+                    // Service immediately: pipelined bytes may sit in the buffered handshake tail
+                    // with nothing left to trigger a readability event.
+                    let idx: u64 = sessions.len() - 1u64
+                    let served: Served = service_conn(
+                        mut sessions[idx].conn,
+                        mut poll,
+                        fd,
+                        1u8,
+                        0u64,
+                    )
+                    sessions[idx].bits = served.bits
+                    sessions[idx].drain_deadline_ms = served.deadline_ms
+                    if served.deadline_ms != 0u64 { drain_active = true }
+                    if !served.alive {
+                        drop_session_at(mut sessions, mut poll, idx)
+                    } else if served.more {
+                        more_after = true
+                    }
+                } else {
+                    conn.close_transport()
+                }
+            }
+        }
+        // Drain sessions that still hold complete buffered frames without another poll.
+        if scan_due || more_after {
+            more_after = false
+            let scan: u64 = 0u64
+            while scan < sessions.len() {
+                if sessions[scan].conn.buffered_len() > 0u64 {
+                    let fd: i32 = sessions[scan].conn.fd()
+                    let served: Served = service_conn(
+                        mut sessions[scan].conn,
+                        mut poll,
+                        fd,
+                        sessions[scan].bits,
+                        sessions[scan].drain_deadline_ms,
+                    )
+                    sessions[scan].bits = served.bits
+                    sessions[scan].drain_deadline_ms = served.deadline_ms
+                    if served.deadline_ms != 0u64 { drain_active = true }
+                    if !served.alive {
+                        drop_session_at(mut sessions, mut poll, scan)
+                    } else {
+                        if served.more { more_after = true }
+                        scan += 1u64
+                    }
+                } else {
+                    scan += 1u64
+                }
+            }
+        }
+        buffered_pending = more_after
+        // Expire sessions whose drain deadline passed while idle.
+        if drain_active {
+            let now2: u64 = now_ms()
+            let still_draining: bool = false
+            let scan: u64 = 0u64
+            while scan < sessions.len() {
+                let deadline: u64 = sessions[scan].drain_deadline_ms
+                if deadline != 0u64 {
+                    if now2 >= deadline {
+                        drop_session_at(mut sessions, mut poll, scan)
+                        continue
+                    }
+                    still_draining = true
+                }
+                scan += 1u64
+            }
+            drain_active = still_draining
+        }
+    }
+    // Close remaining sessions and any queued-but-unadmitted connections.
+    while sessions.len() > 0u64 {
+        drop_session_at(mut sessions, mut poll, 0u64)
+    }
+    let leftover: Vec<blood_websocket.ServerConnection> = take_pending(inbox)
+    for conn in move leftover {
+        conn.close_transport()
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sync.Shared.release_mutex(move inbox)
+    std.sync.Shared.release_atomic(move stop)
+}
+
+/// Wakes the poller after enqueueing one connection from `Exchange.on_upgrade`.
+pub fn enqueue_connection(
+    inbox: std.sync.Shared<std.sync.Mutex<Inbox>>,
+    waker: std.sys.Waker,
+    move conn: blood_websocket.ServerConnection,
+) {
+    std.sync.Shared.with_mutex(inbox, |mut i: Inbox| { i.pending.push(move conn) })
+    std.sys.Waker.wake(waker)
+}

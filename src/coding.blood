@@ -1,0 +1,164 @@
+/// RFC 6455 opcodes and close codes (port of `tungstenite::protocol::frame::coding`).
+namespace blood_websocket
+
+/// Data opcodes (RFC 6455 §5.2).
+@derive(Copy, std.Eq, std.Show)
+pub enum Data {
+    Continue,
+    Text,
+    Binary,
+    Reserved(u8),
+}
+
+/// Control opcodes (RFC 6455 §5.2).
+@derive(Copy, std.Eq, std.Show)
+pub enum Control {
+    Close,
+    Ping,
+    Pong,
+    Reserved(u8),
+}
+
+/// Frame opcode: data (text/binary/continuation) or control (close/ping/pong).
+@derive(Copy, std.Eq, std.Show)
+pub enum OpCode {
+    Data(Data),
+    Control(Control),
+}
+
+/// Wire byte of a data opcode (matches `tungstenite`'s `From<OpCode> for u8`).
+pub fn Data.to_u8(d: Data) -> u8 {
+    match d {
+        Data.Continue => 0x0u8,
+        Data.Text => 0x1u8,
+        Data.Binary => 0x2u8,
+        Data.Reserved(code) => code,
+    }
+}
+
+/// Wire byte of a control opcode.
+pub fn Control.to_u8(c: Control) -> u8 {
+    match c {
+        Control.Close => 0x8u8,
+        Control.Ping => 0x9u8,
+        Control.Pong => 0xau8,
+        Control.Reserved(code) => code,
+    }
+}
+
+/// Wire byte of any opcode.
+pub fn OpCode.to_u8(o: OpCode) -> u8 {
+    match o {
+        OpCode.Data(d) => Data.to_u8(d),
+        OpCode.Control(c) => Control.to_u8(c),
+    }
+}
+
+/// Decodes the low nibble of a frame's first byte.
+pub fn OpCode.from_u8(byte: u8) -> OpCode {
+    if byte == 0u8 { return OpCode.Data(Data.Continue) }
+    if byte == 1u8 { return OpCode.Data(Data.Text) }
+    if byte == 2u8 { return OpCode.Data(Data.Binary) }
+    if byte >= 3u8 && byte <= 7u8 { return OpCode.Data(Data.Reserved(byte)) }
+    if byte == 8u8 { return OpCode.Control(Control.Close) }
+    if byte == 9u8 { return OpCode.Control(Control.Ping) }
+    if byte == 10u8 { return OpCode.Control(Control.Pong) }
+    OpCode.Control(Control.Reserved(byte))
+}
+
+/// Whether the opcode is a control frame (close, ping, pong, reserved control).
+pub fn OpCode.is_control(o: OpCode) -> bool {
+    o is OpCode.Control(_)
+}
+
+/// Whether the opcode is reserved and therefore a protocol error on the wire.
+pub fn OpCode.is_reserved(o: OpCode) -> bool {
+    match o {
+        OpCode.Data(Data.Reserved(_)) => true,
+        OpCode.Control(Control.Reserved(_)) => true,
+        _ => false,
+    }
+}
+
+/// Close status code with RFC 6455 §7.4 semantics (port of `tungstenite`'s `CloseCode`).
+@derive(Copy, std.Eq, std.Show)
+pub enum CloseCode {
+    Normal,
+    Away,
+    Protocol,
+    Unsupported,
+    Status,
+    Abnormal,
+    Invalid,
+    Policy,
+    Size,
+    Extension,
+    Error,
+    Restart,
+    Again,
+    Tls,
+    Reserved(u16),
+    Iana(u16),
+    Library(u16),
+    Bad(u16),
+}
+
+/// Maps a wire status code to its `CloseCode` classification.
+pub fn CloseCode.from_u16(code: u16) -> CloseCode {
+    match code {
+        1000u16 => CloseCode.Normal,
+        1001u16 => CloseCode.Away,
+        1002u16 => CloseCode.Protocol,
+        1003u16 => CloseCode.Unsupported,
+        1005u16 => CloseCode.Status,
+        1006u16 => CloseCode.Abnormal,
+        1007u16 => CloseCode.Invalid,
+        1008u16 => CloseCode.Policy,
+        1009u16 => CloseCode.Size,
+        1010u16 => CloseCode.Extension,
+        1011u16 => CloseCode.Error,
+        1012u16 => CloseCode.Restart,
+        1013u16 => CloseCode.Again,
+        1014u16 => CloseCode.Iana(code),
+        1015u16 => CloseCode.Tls,
+        _ => CloseCode.classify_other(code),
+    }
+}
+
+priv fn CloseCode.classify_other(code: u16) -> CloseCode {
+    if code >= 1u16 && code <= 999u16 { return CloseCode.Bad(code) }
+    if code >= 1016u16 && code <= 2999u16 { return CloseCode.Reserved(code) }
+    if code >= 3000u16 && code <= 3999u16 { return CloseCode.Iana(code) }
+    if code >= 4000u16 && code <= 4999u16 { return CloseCode.Library(code) }
+    CloseCode.Bad(code)
+}
+
+/// Wire status code of a `CloseCode`.
+pub fn CloseCode.to_u16(c: CloseCode) -> u16 {
+    match c {
+        CloseCode.Normal => 1000u16,
+        CloseCode.Away => 1001u16,
+        CloseCode.Protocol => 1002u16,
+        CloseCode.Unsupported => 1003u16,
+        CloseCode.Status => 1005u16,
+        CloseCode.Abnormal => 1006u16,
+        CloseCode.Invalid => 1007u16,
+        CloseCode.Policy => 1008u16,
+        CloseCode.Size => 1009u16,
+        CloseCode.Extension => 1010u16,
+        CloseCode.Error => 1011u16,
+        CloseCode.Restart => 1012u16,
+        CloseCode.Again => 1013u16,
+        CloseCode.Tls => 1015u16,
+        CloseCode.Reserved(code) => code,
+        CloseCode.Iana(code) => code,
+        CloseCode.Library(code) => code,
+        CloseCode.Bad(code) => code,
+    }
+}
+
+/// Whether `c` may appear in a received Close frame without being replaced by
+/// `CloseCode.Protocol` (tungstenite `CloseCode::is_allowed`).
+pub fn CloseCode.is_allowed(c: CloseCode) -> bool {
+    !(c is CloseCode.Bad(_) | CloseCode.Reserved(_) | CloseCode.Status | CloseCode.Abnormal | CloseCode.Tls)
+}

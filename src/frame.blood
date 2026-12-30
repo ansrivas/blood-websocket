@@ -1,0 +1,252 @@
+/// RFC 6455 frame header and frame values (port of `tungstenite::protocol::frame::frame`).
+namespace blood_websocket
+
+/// Close frame payload: status code plus UTF-8 reason.
+@derive(std.Eq, std.Show)
+pub struct CloseFrame {
+    pub code: CloseCode,
+    pub reason: str,
+}
+
+/// One parsed frame header: FIN/RSV flags, opcode and optional masking key.
+@derive(Copy, std.Eq)
+pub struct FrameHeader {
+    pub is_final: bool,
+    pub rsv1: bool,
+    pub rsv2: bool,
+    pub rsv3: bool,
+    pub opcode: OpCode,
+    pub mask: Option<[u8; 4]>,
+}
+
+/// Result of parsing a frame header from a byte slice.
+@derive(Copy, std.Eq)
+pub struct ParsedHeader {
+    pub header: FrameHeader,
+    pub length: u64,
+    pub consumed: u64,
+}
+
+/// Default frame header: FIN, Close opcode, no mask (tungstenite `FrameHeader::default`).
+pub fn FrameHeader.new() -> FrameHeader {
+    FrameHeader {
+        is_final: true,
+        rsv1: false,
+        rsv2: false,
+        rsv3: false,
+        opcode: OpCode.Control(Control.Close),
+        mask: Option.None,
+    }
+}
+
+/// 0 for 7-bit length, 2 for 16-bit length, 8 for 64-bit length.
+priv fn length_extra(length: u64) -> u64 {
+    if length < 126u64 { 0u64 } else if length <= 0xffffu64 { 2u64 } else { 8u64 }
+}
+
+/// Header byte length for `length` payload bytes.
+pub fn FrameHeader.len(h: FrameHeader, length: u64) -> u64 {
+    let mask_bytes: u64 = if h.mask is Option.Some(_) { 4u64 } else { 0u64 }
+    2u64 + length_extra(length) + mask_bytes
+}
+
+/// Parses one frame header from `rx`. `None` means incomplete; invalid reserved opcodes and
+/// non-minimal/overflowing lengths fail with `Error.Protocol`.
+pub fn FrameHeader.parse(rx: [u8]) -> Option<ParsedHeader> fails { Error } {
+    if rx.len < 2u64 { return Option.None }
+    let first: u8 = rx[0]
+    let second: u8 = rx[1]
+    let is_final: bool = (first & 0x80u8) != 0u8
+    let rsv1: bool = (first & 0x40u8) != 0u8
+    let rsv2: bool = (first & 0x20u8) != 0u8
+    let rsv3: bool = (first & 0x10u8) != 0u8
+    let opcode: OpCode = OpCode.from_u8(first & 0x0fu8)
+    if opcode.is_reserved() {
+        fail protocol_error(.InvalidOpcode { code: first & 0x0fu8 })
+    }
+    let masked: bool = (second & 0x80u8) != 0u8
+    let len7: u8 = second & 0x7fu8
+    let at: u64 = 2u64
+    let length: u64 = len7.to_u64()
+    if len7 == 126u8 {
+        if rx.len < 4u64 { return Option.None }
+        length = ((rx[2].to_u64() << 8) | rx[3].to_u64())
+        if length < 126u64 { fail protocol_error(.InvalidLength) }
+        at = 4u64
+    } else if len7 == 127u8 {
+        if rx.len < 10u64 { return Option.None }
+        length = std.bytes.load_u64_be(rx, 2u64)
+        // RFC 6455 §5.2: the most significant bit must be 0 and the minimal encoding used.
+        if (length >> 63) != 0u64 || length <= 0xffffu64 { fail protocol_error(.InvalidLength) }
+        at = 10u64
+    }
+    let mask: Option<[u8; 4]> = if masked {
+        if rx.len < at + 4u64 { return Option.None }
+        let key: [u8; 4] = [rx[at], rx[at + 1u64], rx[at + 2u64], rx[at + 3u64]]
+        at += 4u64
+        Option.Some(key)
+    } else {
+        Option.None
+    }
+    Option.Some(ParsedHeader {
+        header: FrameHeader { is_final, rsv1, rsv2, rsv3, opcode, mask },
+        length,
+        consumed: at,
+    })
+}
+
+/// Writes `header` for `length` payload bytes into `dst` (max 14 bytes), returning the byte
+/// count. One stack buffer avoids several `push_byte` capacity checks per frame.
+priv fn header_bytes(h: FrameHeader, length: u64, mut dst: [u8; 14]) -> u64 {
+    let b0: u8 = OpCode.to_u8(h.opcode)
+    if h.is_final { b0 = b0 | 0x80u8 }
+    if h.rsv1 { b0 = b0 | 0x40u8 }
+    if h.rsv2 { b0 = b0 | 0x20u8 }
+    if h.rsv3 { b0 = b0 | 0x10u8 }
+    dst[0] = b0
+    let masked: bool = h.mask is Option.Some(_)
+    let mbit: u8 = if masked { 0x80u8 } else { 0u8 }
+    let at: u64 = 2u64
+    if length < 126u64 {
+        dst[1] = mbit | length.to_u8()
+    } else if length <= 0xffffu64 {
+        dst[1] = mbit | 126u8
+        dst[2] = (length >> 8).to_u8()
+        dst[3] = length.to_u8()
+        at = 4u64
+    } else {
+        dst[1] = mbit | 127u8
+        let hi: u64 = length >> 32
+        let lo: u64 = length & 0xffff_ffffu64
+        dst[2] = (hi >> 24).to_u8()
+        dst[3] = (hi >> 16).to_u8()
+        dst[4] = (hi >> 8).to_u8()
+        dst[5] = hi.to_u8()
+        dst[6] = (lo >> 24).to_u8()
+        dst[7] = (lo >> 16).to_u8()
+        dst[8] = (lo >> 8).to_u8()
+        dst[9] = lo.to_u8()
+        at = 10u64
+    }
+    if h.mask is Option.Some(key) {
+        dst[at] = key[0]
+        dst[at + 1u64] = key[1]
+        dst[at + 2u64] = key[2]
+        dst[at + 3u64] = key[3]
+        at += 4u64
+    }
+    at
+}
+
+/// Appends `header` for `length` payload bytes to `out` (no payload written).
+pub fn FrameHeader.format_into(mut out: std.bytes.Bytes, h: FrameHeader, length: u64) {
+    let raw: [u8; 14] = [0u8; 14]
+    let n: u64 = header_bytes(h, length, mut raw)
+    out.push_bytes(raw[0..n])
+}
+
+/// One WebSocket frame: header plus payload bytes.
+pub struct Frame {
+    priv header: FrameHeader,
+    priv payload: std.bytes.Bytes,
+}
+
+/// Builds a frame from any header and payload.
+pub fn Frame.from_payload(header: FrameHeader, move payload: std.bytes.Bytes) -> Frame {
+    Frame { header, payload: move payload }
+}
+
+/// Builds a data frame (text/binary/continuation) with `is_final` set.
+pub fn Frame.message(move payload: std.bytes.Bytes, opcode: OpCode, is_final: bool) -> Frame {
+    let h = FrameHeader { is_final, opcode, ..FrameHeader.new() }
+    Frame { header: h, payload: move payload }
+}
+
+/// Builds a Ping control frame.
+pub fn Frame.ping(move data: std.bytes.Bytes) -> Frame {
+    let h = FrameHeader { opcode: OpCode.Control(Control.Ping), ..FrameHeader.new() }
+    Frame { header: h, payload: move data }
+}
+
+/// Builds a Pong control frame.
+pub fn Frame.pong(move data: std.bytes.Bytes) -> Frame {
+    let h = FrameHeader { opcode: OpCode.Control(Control.Pong), ..FrameHeader.new() }
+    Frame { header: h, payload: move data }
+}
+
+/// Builds a Close frame from an optional code/reason.
+pub fn Frame.close(msg: Option<CloseFrame>) -> Frame {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    match msg {
+        .Some(frame) => {
+            payload.push_u16_be(CloseCode.to_u16(frame.code))
+            payload.push_str(frame.reason)
+        },
+        .None => (),
+    }
+    let h = FrameHeader { opcode: OpCode.Control(Control.Close), ..FrameHeader.new() }
+    Frame { header: h, payload }
+}
+
+/// Header of `f`.
+pub fn Frame.header(f: Frame) -> FrameHeader { f.header }
+
+/// Payload bytes of `f`.
+pub fn Frame.payload(f: Frame) -> [u8] from { f } { f.payload.view_of() }
+
+/// Payload length of `f`.
+pub fn Frame.payload_len(f: Frame) -> u64 { f.payload.len() }
+
+/// Total encoded length (header + payload) of `f`.
+pub fn Frame.len(f: Frame) -> u64 { FrameHeader.len(f.header, f.payload.len()) + f.payload.len() }
+
+/// Whether `f` carries a masking key.
+pub fn Frame.is_masked(f: Frame) -> bool { f.header.mask is Option.Some(_) }
+
+/// Sets or clears the masking key on `f` (does not mask the payload yet; `format_into` does).
+pub fn Frame.set_mask(mut f: Frame, mask: Option<[u8; 4]>) {
+    f.header.mask = mask
+}
+
+/// Takes the payload out of `f`.
+pub fn Frame.into_payload(move f: Frame) -> std.bytes.Bytes {
+    f.payload
+}
+
+/// Parses a Close frame payload: empty -> no status, one byte -> protocol error,
+/// otherwise a big-endian code and UTF-8 reason.
+pub fn Frame.into_close(move f: Frame) -> Option<CloseFrame> fails { Error } {
+    let n: u64 = f.payload.len()
+    if n == 0u64 { return Option.None }
+    if n == 1u64 { fail protocol_error(.InvalidCloseSequence) }
+    let raw: [u8] = f.payload.view_of()
+    let code_u16: u16 = ((raw[0].to_u16() << 8) | raw[1].to_u16())
+    let reason: str = try {
+        std.bytes.to_str(f.payload.view_range(2u64, n))?
+    } catch {
+        std.Malformed { at } => fail Error.Utf8 { at: at + 2u64 },
+    }
+    Option.Some(CloseFrame { code: CloseCode.from_u16(code_u16), reason })
+}
+
+/// Encodes `header` plus `payload` into `out`, masking the payload when `header.mask` is set.
+pub fn encode_frame_into(mut out: std.bytes.Bytes, header: FrameHeader, payload: [u8]) {
+    let length: u64 = payload.len
+    FrameHeader.format_into(mut out, header, length)
+    match header.mask {
+        .Some(key) => xor_key_into(mut out, payload, key),
+        .None => out.push_bytes(payload),
+    }
+}
+
+/// Encodes `f` (header + payload, masking the payload when `f.header.mask` is set) into `out`.
+pub fn Frame.format_into(mut out: std.bytes.Bytes, f: Frame) {
+    encode_frame_into(mut out, f.header, f.payload.view_of())
+}
+
+/// Encodes `f` into a fresh `Bytes`.
+pub fn Frame.to_bytes(f: Frame) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(Frame.len(f))
+    Frame.format_into(mut out, f)
+    out
+}

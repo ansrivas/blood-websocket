@@ -1,0 +1,571 @@
+/// Sans-I/O WebSocket connection state machine (port of `tungstenite::protocol`).
+///
+/// The caller owns the transport: [[WebSocket.feed]] received bytes, calls
+/// [[WebSocket.poll_message]] for complete messages, drains [[WebSocket.out_view]] to the
+/// socket, and calls [[WebSocket.queue]] / [[WebSocket.close]] to send. Automatic Pong and
+/// Close replies are queued in the same outbound buffer.
+namespace blood_websocket
+
+/// Server or client endpoint.
+@derive(Copy, std.Eq, std.Show)
+pub enum Role {
+    Server,
+    Client,
+}
+
+/// Connection limits and behavior knobs (`tungstenite::protocol::WebSocketConfig`).
+@derive(Copy)
+pub struct WebSocketConfig {
+    pub read_buffer_size: u64 = 131_072u64,
+    pub write_buffer_size: u64 = 131_072u64,
+    pub max_write_buffer_size: u64 = std.u64.MAX,
+    pub max_message_size: Option<u64> = Option.Some(67_108_864u64),
+    pub max_frame_size: Option<u64> = Option.Some(16_777_216u64),
+    pub accept_unmasked_frames: bool = false,
+}
+
+/// Default configuration (64 MiB message / 16 MiB frame limits).
+pub fn WebSocketConfig.new() -> WebSocketConfig { WebSocketConfig {} }
+
+/// Returns a copy with `max_message_size` replaced.
+pub fn WebSocketConfig.with_max_message_size(c: WebSocketConfig, max: Option<u64>) -> WebSocketConfig {
+    WebSocketConfig { max_message_size: max, ..c }
+}
+
+/// Returns a copy with `max_frame_size` replaced.
+pub fn WebSocketConfig.with_max_frame_size(c: WebSocketConfig, max: Option<u64>) -> WebSocketConfig {
+    WebSocketConfig { max_frame_size: max, ..c }
+}
+
+/// Returns a copy with `max_write_buffer_size` replaced.
+pub fn WebSocketConfig.with_max_write_buffer_size(c: WebSocketConfig, max: u64) -> WebSocketConfig {
+    WebSocketConfig { max_write_buffer_size: max, ..c }
+}
+
+/// Returns a copy with `accept_unmasked_frames` replaced.
+pub fn WebSocketConfig.with_accept_unmasked_frames(c: WebSocketConfig, yes: bool) -> WebSocketConfig {
+    WebSocketConfig { accept_unmasked_frames: yes, ..c }
+}
+
+/// Connection lifecycle (tungstenite `WebSocketState`).
+@derive(Copy, std.Eq)
+priv enum State {
+    Active,
+    ClosedByUs,
+    ClosedByPeer,
+    CloseAcknowledged,
+    Terminated,
+}
+
+/// Outcome of queueing a message: queued, or refused because the out buffer is at its cap.
+pub enum QueueOutcome {
+    Queued,
+    WriteBufferFull { message: Message },
+}
+
+/// A WebSocket connection over caller-managed buffers.
+pub struct WebSocket {
+    priv role: Role,
+    priv config: WebSocketConfig,
+    priv codec: FrameCodec,
+    priv state: State,
+    priv incomplete: Option<IncompleteMessage>,
+    priv additional_send: Option<Frame>,
+    priv out_fragment: Option<Data>,
+    priv eof: bool,
+}
+
+/// Fresh connection with no buffered bytes.
+pub fn WebSocket.new(role: Role, config: WebSocketConfig) -> WebSocket {
+    let codec = FrameCodec.new()
+    codec.set_max_out_buffer_len(config.max_write_buffer_size)
+    WebSocket {
+        role,
+        config,
+        codec,
+        state: .Active,
+        incomplete: Option.None,
+        additional_send: Option.None,
+        out_fragment: Option.None,
+        eof: false,
+    }
+}
+
+/// Connection primed with bytes already read after the handshake (pipelined frames).
+pub fn WebSocket.from_partially_read(move part: std.bytes.Bytes, role: Role, config: WebSocketConfig) -> WebSocket {
+    let codec = FrameCodec.from_partially_read(move part)
+    codec.set_max_out_buffer_len(config.max_write_buffer_size)
+    WebSocket {
+        role,
+        config,
+        codec,
+        state: .Active,
+        incomplete: Option.None,
+        additional_send: Option.None,
+        out_fragment: Option.None,
+        eof: false,
+    }
+}
+
+/// Endpoint role.
+pub fn WebSocket.role(ws: WebSocket) -> Role { ws.role }
+
+/// Active configuration.
+pub fn WebSocket.config(ws: WebSocket) -> WebSocketConfig { ws.config }
+
+/// Whether the endpoint may still deliver messages to the caller (active, or we closed and
+/// the peer may still send in-flight data).
+pub fn WebSocket.can_read(ws: WebSocket) -> bool {
+    ws.state is State.Active || ws.state is State.ClosedByUs
+}
+
+/// Whether the endpoint may still send messages (still active).
+pub fn WebSocket.can_write(ws: WebSocket) -> bool { ws.state is State.Active }
+
+/// Whether the connection reached its terminal state.
+pub fn WebSocket.is_terminated(ws: WebSocket) -> bool { ws.state is State.Terminated }
+
+/// Appends received bytes from the transport.
+pub fn WebSocket.feed(mut ws: WebSocket, bytes: [u8]) {
+    ws.codec.push_in(bytes)
+}
+
+/// Signals transport EOF; `poll_message` then reports `ConnectionClosed` or
+/// `ResetWithoutClosingHandshake`.
+pub fn WebSocket.feed_eof(mut ws: WebSocket) { ws.eof = true }
+
+/// Bytes queued for the transport.
+pub fn WebSocket.out_view(ws: WebSocket) -> [u8] from { ws } { ws.codec.out_view() }
+
+/// Number of bytes queued for the transport.
+pub fn WebSocket.out_len(ws: WebSocket) -> u64 { ws.codec.out_len() }
+
+/// Drops `n` bytes already written to the transport from the front of the out buffer.
+pub fn WebSocket.consume_out(mut ws: WebSocket, n: u64) { ws.codec.consume_out(n) }
+
+/// Whether buffered inbound bytes remain unparsed.
+pub fn WebSocket.in_len(ws: WebSocket) -> u64 { ws.codec.in_len() }
+
+/// Returns `config` with `mask` applied to frames the client sends; fails `MissingMask`
+/// when a client tries to send without one.
+priv fn masked_header(role: Role, header: FrameHeader, mask: Option<[u8; 4]>) -> FrameHeader fails { Error } {
+    match role {
+        Role.Server => header,
+        Role.Client => match mask {
+            .Some(key) => FrameHeader { mask: Option.Some(key), ..header },
+            .None => fail protocol_error(.MissingMask),
+        },
+    }
+}
+
+/// Replaces `additional_send` when it is empty or only a Pong (tungstenite `set_additional`).
+priv fn WebSocket.set_additional(mut ws: WebSocket, move frame: Frame) {
+    let replace: bool = match ws.additional_send {
+        .None => true,
+        .Some(existing) => Frame.header(existing).opcode is OpCode.Control(Control.Pong),
+    }
+    if replace { ws.additional_send = Option.Some(move frame) }
+}
+
+/// Tries to move `additional_send` into the out buffer; keeps it pending if the cap refuses.
+priv fn flush_additional(mut ws: WebSocket, reply_mask: Option<[u8; 4]>) -> () fails { Error } {
+    let pending: Option<Frame> = std.mem.take(mut ws.additional_send)
+    let .Some(frame) = pending else { return }
+    let h = Frame.header(frame)
+    let plen: u64 = Frame.payload_len(frame)
+    let hh_result: Result<FrameHeader, Error> = try {
+        .Ok(masked_header(ws.role, h, reply_mask)?)
+    } catch {
+        e => .Err(e),
+    }
+    let hh: FrameHeader = match move hh_result {
+        .Ok(got) => got,
+        .Err(error) => {
+            // Put the reply back so a retry with a valid key still sends it.
+            ws.additional_send = Option.Some(move frame)
+            fail error
+        },
+    }
+    let required: u64 = FrameHeader.len(hh, plen) + plen
+    if !ws.codec.capacity_ok(required) {
+        ws.additional_send = Option.Some(frame)
+        return
+    }
+    Frame.set_mask(mut frame, hh.mask)
+    ws.codec.buffer_frame_forced(frame)
+}
+
+/// A close frame with a disallowed status code maps to 1002 "Protocol violation".
+priv fn validate_received_close(frame: CloseFrame) -> CloseFrame {
+    if !frame.code.is_allowed() {
+        CloseFrame { code: CloseCode.Protocol, reason: "Protocol violation" }
+    } else {
+        frame
+    }
+}
+
+priv fn check_max_size(size: u64, max: Option<u64>) -> () fails { Error } {
+    match max {
+        .Some(limit) => if size > limit { fail capacity_too_long(size, limit) },
+        .None => (),
+    }
+}
+
+/// Pops the next complete message from buffered input, or `None` when more bytes are needed.
+///
+/// Handles fragmentation, auto-Pong replies, and the Close handshake. `reply_mask` supplies
+/// the masking key for automatic client replies (clients pass a fresh key per call).
+pub fn WebSocket.poll_message(mut ws: WebSocket, reply_mask: Option<[u8; 4]>) -> Option<Message> fails { Error } {
+    while true {
+        if ws.state is State.Terminated { fail Error.AlreadyClosed }
+        flush_additional(mut ws, reply_mask)?
+        if ws.role is Role.Server && !(ws.state is State.Active || ws.state is State.ClosedByUs) && ws.additional_send is Option.None {
+            // The peer's Close was acknowledged but the Close reply may still sit in the out
+            // buffer. Let the caller drain it before reporting the connection closed.
+            if ws.codec.out_len() > 0u64 { return Option.None }
+            ws.state = .Terminated
+            fail Error.ConnectionClosed
+        }
+        let policy: MaskPolicy = if ws.role is Role.Client {
+            MaskPolicy.Client
+        } else if ws.config.accept_unmasked_frames {
+            MaskPolicy.ServerAcceptUnmasked
+        } else {
+            MaskPolicy.ServerStrict
+        }
+        let maybe_frame: Option<Frame> = ws.codec.next_frame(ws.config.max_frame_size, policy)?
+        let .Some(frame) = maybe_frame else {
+            if ws.eof {
+                let was_closed: bool = ws.state is State.ClosedByPeer || ws.state is State.CloseAcknowledged
+                if was_closed && (ws.additional_send is Option.Some(_) || ws.codec.out_len() > 0u64) {
+                    // Let the caller flush the required Close reply/queued close bytes before
+                    // reporting the clean close.
+                    return Option.None
+                }
+                ws.state = .Terminated
+                if was_closed { fail Error.ConnectionClosed }
+                fail protocol_error(.ResetWithoutClosingHandshake)
+            }
+            return Option.None
+        }
+        if !(ws.state is State.Active || ws.state is State.ClosedByUs) {
+            fail protocol_error(.ReceivedAfterClosing)
+        }
+        let h: FrameHeader = Frame.header(frame)
+        if h.rsv1 || h.rsv2 || h.rsv3 {
+            fail protocol_error(.NonZeroReservedBits)
+        }
+        if ws.role is Role.Client && Frame.is_masked(frame) {
+            fail protocol_error(.MaskedFrameFromServer)
+        }
+        match h.opcode {
+            OpCode.Control(control) => {
+                if !h.is_final { fail protocol_error(.FragmentedControlFrame) }
+                if Frame.payload_len(frame) > 125u64 { fail protocol_error(.ControlFrameTooBig) }
+                match control {
+                    Control.Close => {
+                        let close: Option<CloseFrame> = Frame.into_close(move frame)?
+                        match ws.state {
+                            State.Active => {
+                                ws.state = .ClosedByPeer
+                                let mapped: Option<CloseFrame> = match close {
+                                    .Some(cf) => Option.Some(validate_received_close(cf)),
+                                    .None => Option.None,
+                                }
+                                let reply: Frame = match mapped {
+                                    .Some(cf) => Frame.close(Option.Some(CloseFrame { code: cf.code, reason: cf.reason.clone() })),
+                                    .None => Frame.close(Option.None),
+                                }
+                                ws.set_additional(reply)
+                                return Option.Some(Message.Close(mapped))
+                            },
+                            State.ClosedByUs => {
+                                ws.state = .CloseAcknowledged
+                                let mapped: Option<CloseFrame> = match close {
+                                    .Some(cf) => Option.Some(validate_received_close(cf)),
+                                    .None => Option.None,
+                                }
+                                return Option.Some(Message.Close(mapped))
+                            },
+                            State.ClosedByPeer | State.CloseAcknowledged => {
+                                // Duplicate Close frame: ignore and keep reading.
+                            },
+                            State.Terminated => fail Error.AlreadyClosed,
+                        }
+                    },
+                    Control.Ping => {
+                        let data: Vec<u8> = Frame.into_payload(move frame).into_vec()
+                        // RFC 6455 §5.5.2: reply to Ping until a Close frame has been received
+                        // (sending our own Close does not stop Pong responses).
+                        if ws.state is State.Active || ws.state is State.ClosedByUs {
+                            let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len())
+                            payload.push_bytes(data)
+                            ws.set_additional(Frame.pong(payload))
+                        }
+                        return Option.Some(Message.Ping(data))
+                    },
+                    Control.Pong => {
+                        let data: Vec<u8> = Frame.into_payload(move frame).into_vec()
+                        return Option.Some(Message.Pong(data))
+                    },
+                    Control.Reserved(code) => fail protocol_error(.UnknownControlFrameType { code }),
+                }
+            },
+            OpCode.Data(data) => {
+                let fin: bool = h.is_final
+                let payload: std.bytes.Bytes = Frame.into_payload(move frame)
+                match data {
+                    Data.Continue => {
+                        let current: Option<IncompleteMessage> = std.mem.take(mut ws.incomplete)
+                        let .Some(inc) = current else { fail protocol_error(.UnexpectedContinueFrame) }
+                        inc.extend(payload.view_of(), ws.config.max_message_size)?
+                        if fin {
+                            let complete: Message = inc.complete()?
+                            return Option.Some(complete)
+                        }
+                        ws.incomplete = Option.Some(inc)
+                    },
+                    Data.Text | Data.Binary => {
+                        if ws.incomplete is Option.Some(_) {
+                            fail protocol_error(.ExpectedFragment { got: data })
+                        }
+                        let is_text: bool = data is Data.Text
+                        if fin {
+                            check_max_size(payload.len(), ws.config.max_message_size)?
+                            if is_text {
+                                let text: str = try {
+                                    payload.into_str()?
+                                } catch {
+                                    std.Malformed { at } => fail Error.Utf8 { at },
+                                }
+                                return Option.Some(Message.Text(text))
+                            }
+                            return Option.Some(Message.Binary(payload.into_vec()))
+                        }
+                        let kind: MessageType = if is_text { .Text } else { .Binary }
+                        let inc = IncompleteMessage.new(kind)
+                        inc.extend(payload.view_of(), ws.config.max_message_size)?
+                        ws.incomplete = Option.Some(inc)
+                    },
+                    Data.Reserved(code) => fail protocol_error(.UnknownDataFrameType { code }),
+                }
+            },
+        }
+    }
+    Option.None
+}
+
+/// Validates an outbound Close frame payload the same way [[WebSocket.close]] does.
+priv fn validate_close_payload(payload: [u8]) -> () fails { Error } {
+    let n: u64 = payload.len
+    if n == 0u64 { return }
+    if n == 1u64 { fail protocol_error(.InvalidCloseSequence) }
+    let code_u16: u16 = ((payload[0].to_u16() << 8) | payload[1].to_u16())
+    if !CloseCode.from_u16(code_u16).is_allowed() { fail protocol_error(.InvalidCloseSequence) }
+    try {
+        std.bytes.validate_utf8(payload[2..n])?
+    } catch {
+        std.Malformed { at } => fail Error.Utf8 { at: at + 2u64 },
+    }
+}
+
+/// Builds the frame header + payload move for a non-control message, checks the out cap,
+/// and queues it; returns the message when the out buffer is full.
+priv fn queue_data_message(mut ws: WebSocket, move message: Message, mask: Option<[u8; 4]>) -> QueueOutcome fails { Error } {
+    match move message {
+        Message.Text(s) => {
+            if ws.out_fragment is Option.Some(_) { fail protocol_error(.ExpectedFragment { got: Data.Text }) }
+            let h: FrameHeader = FrameHeader { is_final: true, opcode: OpCode.Data(Data.Text), ..FrameHeader.new() }
+            let hh: FrameHeader = masked_header(ws.role, h, mask)?
+            let bytes: [u8] = s
+            let plen: u64 = bytes.len
+            if !ws.codec.capacity_ok(FrameHeader.len(hh, plen) + plen) {
+                return QueueOutcome.WriteBufferFull { message: Message.Text(s) }
+            }
+            ws.codec.encode_frame(hh, bytes)
+            QueueOutcome.Queued
+        },
+        Message.Binary(data) => {
+            if ws.out_fragment is Option.Some(_) { fail protocol_error(.ExpectedFragment { got: Data.Binary }) }
+            let h: FrameHeader = FrameHeader { is_final: true, opcode: OpCode.Data(Data.Binary), ..FrameHeader.new() }
+            let hh: FrameHeader = masked_header(ws.role, h, mask)?
+            let plen: u64 = data.len()
+            if !ws.codec.capacity_ok(FrameHeader.len(hh, plen) + plen) {
+                return QueueOutcome.WriteBufferFull { message: Message.Binary(data) }
+            }
+            ws.codec.encode_frame(hh, data)
+            QueueOutcome.Queued
+        },
+        Message.Ping(data) => {
+            let plen: u64 = data.len()
+            // RFC 6455 §5.5: control frame payloads are limited to 125 bytes.
+            if plen > 125u64 { fail protocol_error(.ControlFrameTooBig) }
+            let h: FrameHeader = FrameHeader { is_final: true, opcode: OpCode.Control(Control.Ping), ..FrameHeader.new() }
+            let hh: FrameHeader = masked_header(ws.role, h, mask)?
+            if !ws.codec.capacity_ok(FrameHeader.len(hh, plen) + plen) {
+                return QueueOutcome.WriteBufferFull { message: Message.Ping(data) }
+            }
+            ws.codec.encode_frame(hh, data)
+            QueueOutcome.Queued
+        },
+        Message.Frame(frame) => {
+            let h: FrameHeader = Frame.header(frame)
+            let plen: u64 = Frame.payload_len(frame)
+            if h.rsv1 || h.rsv2 || h.rsv3 { fail protocol_error(.NonZeroReservedBits) }
+            if h.opcode.is_reserved() { fail protocol_error(.InvalidOpcode { code: OpCode.to_u8(h.opcode) }) }
+            let is_close: bool = h.opcode is OpCode.Control(Control.Close)
+            let data_op: Option<Data> = match h.opcode {
+                OpCode.Data(d) => Option.Some(d),
+                OpCode.Control(_) => Option.None,
+            }
+            if h.opcode.is_control() {
+                if !h.is_final { fail protocol_error(.FragmentedControlFrame) }
+                if plen > 125u64 { fail protocol_error(.ControlFrameTooBig) }
+                if is_close { validate_close_payload(Frame.payload(frame))? }
+            } else {
+                match data_op {
+                    .Some(Data.Continue) => {
+                        if ws.out_fragment is Option.None { fail protocol_error(.UnexpectedContinueFrame) }
+                    },
+                    .Some(d) => {
+                        if ws.out_fragment is Option.Some(_) { fail protocol_error(.ExpectedFragment { got: d }) }
+                    },
+                    .None => (),
+                }
+            }
+            // Raw frames still obey role masking: servers never mask, clients always do.
+            let wire_h: FrameHeader = if ws.role is Role.Server {
+                FrameHeader { mask: Option.None, ..h }
+            } else {
+                h
+            }
+            let hh: FrameHeader = masked_header(ws.role, wire_h, mask)?
+            if !ws.codec.capacity_ok(FrameHeader.len(hh, plen) + plen) {
+                return QueueOutcome.WriteBufferFull { message: Message.Frame(frame) }
+            }
+            Frame.set_mask(mut frame, hh.mask)
+            ws.codec.buffer_frame_forced(frame)
+            if is_close { ws.state = .ClosedByUs }
+            match data_op {
+                .Some(Data.Continue) => if h.is_final { ws.out_fragment = Option.None },
+                .Some(Data.Text) | .Some(Data.Binary) => if !h.is_final { ws.out_fragment = data_op },
+                _ => (),
+            }
+            QueueOutcome.Queued
+        },
+        Message.Close(_) | Message.Pong(_) => QueueOutcome.Queued,
+    }
+}
+
+/// Clones a Close frame payload so a retryable queue failure can return the original message.
+priv fn copy_close_frame(code: Option<CloseFrame>) -> Option<CloseFrame> {
+    match code {
+        .Some(cf) => Option.Some(CloseFrame { code: cf.code, reason: cf.reason.clone() }),
+        .None => Option.None,
+    }
+}
+
+/// Queues one message for sending (framed, and masked for a client). Does not write to the
+/// transport; the caller drains [[WebSocket.out_view]]. When the out buffer cap is hit, the
+/// message is returned unchanged in `.WriteBufferFull` so it can be retried.
+///
+/// Explicit `Pong` messages are buffered in order as ordinary frames; automatic Pong/Close
+/// replies to peer control frames live in a separate pending-reply slot. `Close` delegates to
+/// [[WebSocket.close]].
+pub fn WebSocket.queue(mut ws: WebSocket, move message: Message, mask: Option<[u8; 4]>) -> QueueOutcome fails { Error } {
+    if ws.state is State.Terminated { fail Error.AlreadyClosed }
+    if !(ws.state is State.Active) { fail protocol_error(.SendAfterClosing) }
+    match move message {
+        Message.Pong(data) => {
+            // RFC 6455 §5.5: control frame payloads are limited to 125 bytes.
+            let plen: u64 = data.len()
+            if plen > 125u64 { fail protocol_error(.ControlFrameTooBig) }
+            let h: FrameHeader = FrameHeader { opcode: OpCode.Control(Control.Pong), ..FrameHeader.new() }
+            let hh: FrameHeader = masked_header(ws.role, h, mask)?
+            // Explicit Pongs are buffered as ordinary frames (not the replaceable automatic
+            // reply slot), so a later inbound Ping cannot overwrite an accepted user Pong.
+            if ws.role is Role.Client && ws.has_pending_reply() {
+                return QueueOutcome.WriteBufferFull { message: Message.Pong(data) }
+            }
+            flush_additional(mut ws, mask)?
+            if ws.has_pending_reply() {
+                return QueueOutcome.WriteBufferFull { message: Message.Pong(data) }
+            }
+            if !ws.codec.capacity_ok(FrameHeader.len(hh, plen) + plen) {
+                return QueueOutcome.WriteBufferFull { message: Message.Pong(data) }
+            }
+            ws.codec.encode_frame(hh, data)
+            QueueOutcome.Queued
+        },
+        Message.Close(code) => {
+            let retry: Option<CloseFrame> = copy_close_frame(code)
+            let res: Result<(), Error> = try {
+                .Ok(ws.close(code, mask)?)
+            } catch {
+                e => .Err(e),
+            }
+            match res {
+                .Ok(()) => QueueOutcome.Queued,
+                .Err(error) => {
+                    if error is Error.WriteBufferFull {
+                        QueueOutcome.WriteBufferFull { message: Message.Close(retry) }
+                    } else {
+                        fail error
+                    }
+                },
+            }
+        },
+        other => {
+            // Automatic replies (Pong/Close) must not be overtaken by application frames, and
+            // clients must not reuse one key for the reply and the following frame.
+            if ws.role is Role.Client && ws.has_pending_reply() {
+                return QueueOutcome.WriteBufferFull { message: other }
+            }
+            flush_additional(mut ws, mask)?
+            if ws.has_pending_reply() {
+                return QueueOutcome.WriteBufferFull { message: other }
+            }
+            queue_data_message(mut ws, move other, mask)?
+        },
+    }
+}
+
+/// Queues a Close frame and moves the state to `ClosedByUs`. Calling again while already
+/// closing is a no-op; fails `WriteBufferFull` (leaving the state active) if the frame does
+/// not fit in the out buffer.
+pub fn WebSocket.close(mut ws: WebSocket, code: Option<CloseFrame>, mask: Option<[u8; 4]>) -> () fails { Error } {
+    if ws.state is State.Terminated { fail Error.AlreadyClosed }
+    if !(ws.state is State.Active) { return () }
+    match code {
+        .Some(cf) => if !cf.code.is_allowed() { fail protocol_error(.InvalidCloseSequence) },
+        .None => (),
+    }
+    let header: FrameHeader = FrameHeader { opcode: OpCode.Control(Control.Close), ..FrameHeader.new() }
+    let hh: FrameHeader = masked_header(ws.role, header, mask)?
+    let frame: Frame = Frame.close(code)
+    let plen: u64 = Frame.payload_len(frame)
+    // RFC 6455 §5.5: Close payload (status code + reason) <= 125 bytes.
+    if plen > 125u64 { fail protocol_error(.ControlFrameTooBig) }
+    // Automatic replies must precede the Close frame; clients must not reuse one key for the
+    // reply and the Close frame, so they return WriteBufferFull to be retried after flushing.
+    if ws.role is Role.Client && ws.has_pending_reply() { fail Error.WriteBufferFull }
+    flush_additional(mut ws, mask)?
+    if ws.has_pending_reply() { fail Error.WriteBufferFull }
+    if !ws.codec.capacity_ok(FrameHeader.len(hh, plen) + plen) {
+        fail Error.WriteBufferFull
+    }
+    Frame.set_mask(mut frame, hh.mask)
+    ws.state = .ClosedByUs
+    ws.codec.buffer_frame_forced(frame)
+}
+
+/// Whether automatic replies (Pong/Close) are still waiting for out-buffer space.
+pub fn WebSocket.has_pending_reply(ws: WebSocket) -> bool {
+    ws.additional_send is Option.Some(_)
+}
+
+/// Moves a queued automatic reply (Pong/Close) into the out buffer when there is room.
+/// Clients must supply a fresh masking key; servers pass `Option.None`.
+pub fn WebSocket.flush_replies(mut ws: WebSocket, mask: Option<[u8; 4]>) -> () fails { Error } {
+    flush_additional(mut ws, mask)?
+}

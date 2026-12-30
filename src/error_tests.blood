@@ -1,0 +1,7 @@
+namespace blood_websocket
+
+test "protocol errors carry named messages" {
+    assert protocol_error(.SendAfterClosing).message() == "Sending after closing is not allowed"
+    assert Error.ConnectionClosed.message() == "Connection closed normally"
+    assert capacity_too_long(9u64, 4u64).message() == "Message too long: 9 > 4"
+}

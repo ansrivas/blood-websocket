@@ -1,0 +1,314 @@
+/// Microbenchmarks: frame codec, masking, protocol round-trips, and `pkg/http` baselines.
+namespace blood_ws_bench
+
+/// 32 KiB payload, the common WebSocket relay chunk (keeps frame headers at 4 bytes).
+priv const PAYLOAD_BYTES: u64 = 32_768u64
+
+/// Returns a 32 KiB buffer filled with a non-zero pattern so the optimizer cannot elide copies.
+priv fn sample_payload() -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.zeroed(PAYLOAD_BYTES)
+    for i in 0u64..PAYLOAD_BYTES {
+        b.set(i, (i & 0xffu64).to_u8())
+    }
+    b
+}
+
+priv fn header_unmasked() -> blood_websocket.FrameHeader {
+    blood_websocket.FrameHeader {
+        is_final: true,
+        rsv1: false,
+        rsv2: false,
+        rsv3: false,
+        opcode: .Data(.Binary),
+        mask: Option.None,
+    }
+}
+
+priv fn header_masked() -> blood_websocket.FrameHeader {
+    blood_websocket.FrameHeader {
+        is_final: true,
+        rsv1: false,
+        rsv2: false,
+        rsv3: false,
+        opcode: .Data(.Binary),
+        mask: Option.Some([0x37u8, 0xfau8, 0x21u8, 0x3du8]),
+    }
+}
+
+// ===================== Frame encode =====================
+
+pub fn bench_encode_unmasked_32k(mut b: std.perf.Bencher) -> u64 {
+    b.set_bytes_per_iter(PAYLOAD_BYTES)
+    let payload: std.bytes.Bytes = sample_payload()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PAYLOAD_BYTES + 16u64)
+    let h: blood_websocket.FrameHeader = header_unmasked()
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        blood_websocket.encode_frame_into(mut out, h, payload.view_of())
+        acc = acc.wrapping_add(out.byte(out.len() - 1u64).to_u64())
+    }
+    acc
+}
+
+pub fn bench_encode_masked_32k(mut b: std.perf.Bencher) -> u64 {
+    b.set_bytes_per_iter(PAYLOAD_BYTES)
+    let payload: std.bytes.Bytes = sample_payload()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PAYLOAD_BYTES + 16u64)
+    let h: blood_websocket.FrameHeader = header_masked()
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        blood_websocket.encode_frame_into(mut out, h, payload.view_of())
+        acc = acc.wrapping_add(out.byte(out.len() - 1u64).to_u64())
+    }
+    acc
+}
+
+pub fn bench_http_encode_unmasked_32k(mut b: std.perf.Bencher) -> u64 {
+    b.set_bytes_per_iter(PAYLOAD_BYTES)
+    let payload: std.bytes.Bytes = sample_payload()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PAYLOAD_BYTES + 16u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        http.ws_encode_frame_into(mut out, true, 0x2u8, payload.view_of(), Option.None)
+        acc = acc.wrapping_add(out.byte(out.len() - 1u64).to_u64())
+    }
+    acc
+}
+
+// ===================== Frame decode =====================
+
+pub fn bench_decode_unmasked_32k(mut b: std.perf.Bencher) -> u64 {
+    b.set_bytes_per_iter(PAYLOAD_BYTES)
+    let payload: std.bytes.Bytes = sample_payload()
+    let wire: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PAYLOAD_BYTES + 16u64)
+    blood_websocket.encode_frame_into(mut wire, header_unmasked(), payload.view_of())
+    let ws = blood_websocket.WebSocket.new(.Client, blood_websocket.WebSocketConfig.new())
+    let acc: u64 = 0u64
+    while b.step() {
+        ws.feed(wire.view_of())
+        let maybe: Option<blood_websocket.Message> = blood_websocket.WebSocket.poll_message(mut ws, Option.None) ?? Option.None
+        match move maybe {
+            .Some(msg) => {
+                let len: u64 = msg.len()
+                let first: u8 = match move msg {
+                    blood_websocket.Message.Binary(data) => if data.len() > 0u64 { data[0] } else { 0u8 },
+                    _ => 0u8,
+                }
+                acc = acc.wrapping_add(len).wrapping_add(first.to_u64())
+            },
+            .None => acc = acc.wrapping_add(1u64),
+        }
+    }
+    acc
+}
+
+pub fn bench_decode_masked_32k(mut b: std.perf.Bencher) -> u64 {
+    b.set_bytes_per_iter(PAYLOAD_BYTES)
+    let payload: std.bytes.Bytes = sample_payload()
+    let wire: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PAYLOAD_BYTES + 16u64)
+    blood_websocket.encode_frame_into(mut wire, header_masked(), payload.view_of())
+    // Server role enforces the 125-byte masking rule and unmasks the payload.
+    let ws = blood_websocket.WebSocket.new(.Server, blood_websocket.WebSocketConfig.new())
+    let acc: u64 = 0u64
+    while b.step() {
+        ws.feed(wire.view_of())
+        let maybe: Option<blood_websocket.Message> = blood_websocket.WebSocket.poll_message(mut ws, Option.None) ?? Option.None
+        match move maybe {
+            .Some(msg) => {
+                let len: u64 = msg.len()
+                let first: u8 = match move msg {
+                    blood_websocket.Message.Binary(data) => if data.len() > 0u64 { data[0] } else { 0u8 },
+                    _ => 0u8,
+                }
+                acc = acc.wrapping_add(len).wrapping_add(first.to_u64())
+            },
+            .None => acc = acc.wrapping_add(1u64),
+        }
+    }
+    acc
+}
+
+pub fn bench_http_decode_unmasked_32k(mut b: std.perf.Bencher) -> u64 {
+    b.set_bytes_per_iter(PAYLOAD_BYTES)
+    let payload: std.bytes.Bytes = sample_payload()
+    let wire: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PAYLOAD_BYTES + 16u64)
+    blood_websocket.encode_frame_into(mut wire, header_unmasked(), payload.view_of())
+    let acc: u64 = 0u64
+    while b.step() {
+        match http.ws_decode_frame(wire.view_of(), 1_048_576u64) {
+            http.WsDecoded.Frame { frame, consumed: _ } => acc = acc.wrapping_add(frame.payload.len()),
+            _ => acc = acc.wrapping_add(1u64),
+        }
+    }
+    acc
+}
+
+// ===================== Masking =====================
+
+pub fn bench_mask_32k(mut b: std.perf.Bencher) -> u64 {
+    b.set_bytes_per_iter(PAYLOAD_BYTES)
+    let src: std.bytes.Bytes = sample_payload()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PAYLOAD_BYTES)
+    let mask: [u8; 4] = [0x37u8, 0xfau8, 0x21u8, 0x3du8]
+    let acc: u64 = 0u64
+    while b.step() {
+        buf.clear()
+        buf.push_bytes(src.view_of())
+        blood_websocket.apply_mask(mut buf.slice_mut(0u64, PAYLOAD_BYTES), mask)
+        acc = acc.wrapping_add(buf.byte(0u64).to_u64())
+    }
+    acc
+}
+
+// ===================== Protocol round-trips =====================
+
+/// Server -> server unmasked binary echo across two `WebSocket` protocol cores (no RNG/masking
+/// cost on either side; receiver accepts the unmasked server frames). Payload is a prebuilt
+/// 8 KiB template cloned per iteration, matching the Rust counterpart.
+pub fn bench_protocol_binary_echo_8k(mut b: std.perf.Bencher) -> u64 {
+    b.set_bytes_per_iter(8_192u64)
+    let cfg: blood_websocket.WebSocketConfig = blood_websocket.WebSocketConfig.new().with_accept_unmasked_frames(true)
+    let left = blood_websocket.WebSocket.new(.Server, cfg)
+    let right = blood_websocket.WebSocket.new(.Server, cfg)
+    let template: Vec<u8> = vec8k(0x61u8)
+    let acc: u64 = 0u64
+    while b.step() {
+        let outbound: Vec<u8> = template.clone()
+        left.queue(blood_websocket.Message.Binary(move outbound), Option.None) ?? blood_websocket.QueueOutcome.Queued
+        right.feed(left.out_view())
+        left.consume_out(left.out_len())
+        let msg: Option<blood_websocket.Message> = right.poll_message(Option.None) ?? Option.None
+        match msg {
+            .Some(m) => { right.queue(m, Option.None) ?? blood_websocket.QueueOutcome.Queued },
+            .None => (),
+        }
+        left.feed(right.out_view())
+        right.consume_out(right.out_len())
+        let back: Option<blood_websocket.Message> = left.poll_message(Option.None) ?? Option.None
+        match back {
+            .Some(m) => acc = acc.wrapping_add(m.len()),
+            .None => acc = acc.wrapping_add(1u64),
+        }
+    }
+    acc
+}
+
+priv fn vec8k(fill: u8) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(8_192u64)
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.zeroed(8_192u64)
+    for i in 0u64..8_192u64 { chunk.set(i, fill) }
+    v.push_bytes(chunk.view_of())
+    v
+}
+
+/// Fragmented text message (16 x 256-byte fragments) read through the server protocol core.
+pub fn bench_fragmented_text_4k(mut b: std.perf.Bencher) -> u64 {
+    b.set_bytes_per_iter(4_096u64)
+    let mask: [u8; 4] = [0x37u8, 0xfau8, 0x21u8, 0x3du8]
+    let wire: std.bytes.Bytes = build_fragmented_text_wire(16u64, 256u64, mask)
+    let server = blood_websocket.WebSocket.new(.Server, blood_websocket.WebSocketConfig.new())
+    let acc: u64 = 0u64
+    while b.step() {
+        server.feed(wire.view_of())
+        let msg: Option<blood_websocket.Message> = server.poll_message(Option.None) ?? Option.None
+        match msg {
+            .Some(m) => acc = acc.wrapping_add(m.len()),
+            .None => acc = acc.wrapping_add(1u64),
+        }
+    }
+    acc
+}
+
+priv fn build_fragmented_text_wire(fragments: u64, chunk: u64, mask: [u8; 4]) -> std.bytes.Bytes {
+    let wire: std.bytes.Bytes = std.bytes.Bytes.with_capacity(fragments * (chunk + 16u64))
+    let chunk_bytes: std.bytes.Bytes = std.bytes.Bytes.zeroed(chunk)
+    for i in 0u64..chunk {
+        chunk_bytes.set(i, 0x61u8)
+    }
+    let i: u64 = 0u64
+    while i < fragments {
+        let first: bool = i == 0u64
+        let last: bool = i + 1u64 == fragments
+        let h = blood_websocket.FrameHeader {
+            is_final: last,
+            rsv1: false,
+            rsv2: false,
+            rsv3: false,
+            opcode: if first { blood_websocket.OpCode.Data(blood_websocket.Data.Text) } else { blood_websocket.OpCode.Data(blood_websocket.Data.Continue) },
+            mask: Option.Some(mask),
+        }
+        blood_websocket.encode_frame_into(mut wire, h, chunk_bytes.view_of())
+        i += 1u64
+    }
+    wire
+}
+
+
+/// Small-message (64 B) server/server unmasked binary echo round-trip.
+pub fn bench_protocol_binary_echo_64b(mut b: std.perf.Bencher) -> u64 {
+    b.set_bytes_per_iter(64u64)
+    let cfg: blood_websocket.WebSocketConfig = blood_websocket.WebSocketConfig.new().with_accept_unmasked_frames(true)
+    let left = blood_websocket.WebSocket.new(.Server, cfg)
+    let right = blood_websocket.WebSocket.new(.Server, cfg)
+    let template: Vec<u8> = vec_sized(64u64, 0x61u8)
+    let acc: u64 = 0u64
+    while b.step() {
+        let outbound: Vec<u8> = template.clone()
+        left.queue(blood_websocket.Message.Binary(move outbound), Option.None) ?? blood_websocket.QueueOutcome.Queued
+        right.feed(left.out_view())
+        left.consume_out(left.out_len())
+        let msg: Option<blood_websocket.Message> = right.poll_message(Option.None) ?? Option.None
+        match msg {
+            .Some(m) => { right.queue(m, Option.None) ?? blood_websocket.QueueOutcome.Queued },
+            .None => (),
+        }
+        left.feed(right.out_view())
+        right.consume_out(right.out_len())
+        let back: Option<blood_websocket.Message> = left.poll_message(Option.None) ?? Option.None
+        match back {
+            .Some(m) => acc = acc.wrapping_add(m.len()),
+            .None => acc = acc.wrapping_add(1u64),
+        }
+    }
+    acc
+}
+
+priv fn vec_sized(n: u64, fill: u8) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(n)
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.zeroed(n)
+    for i in 0u64..n { chunk.set(i, fill) }
+    v.push_bytes(chunk.view_of())
+    v
+}
+
+/// Small framed text echo (64 B text) across two protocol cores (exercises UTF-8 + text path).
+pub fn bench_protocol_text_echo_64b(mut b: std.perf.Bencher) -> u64 {
+    b.set_bytes_per_iter(64u64)
+    let cfg: blood_websocket.WebSocketConfig = blood_websocket.WebSocketConfig.new().with_accept_unmasked_frames(true)
+    let left = blood_websocket.WebSocket.new(.Server, cfg)
+    let right = blood_websocket.WebSocket.new(.Server, cfg)
+    let template: Vec<u8> = vec_sized(64u64, 0x61u8)
+    let acc: u64 = 0u64
+    while b.step() {
+        let text: str = std.bytes.to_str(template.view_of()) ?? ""
+        left.queue(blood_websocket.Message.Text(text), Option.None) ?? blood_websocket.QueueOutcome.Queued
+        right.feed(left.out_view())
+        left.consume_out(left.out_len())
+        let msg: Option<blood_websocket.Message> = right.poll_message(Option.None) ?? Option.None
+        match msg {
+            .Some(m) => { right.queue(m, Option.None) ?? blood_websocket.QueueOutcome.Queued },
+            .None => (),
+        }
+        left.feed(right.out_view())
+        right.consume_out(right.out_len())
+        let back: Option<blood_websocket.Message> = left.poll_message(Option.None) ?? Option.None
+        match back {
+            .Some(m) => acc = acc.wrapping_add(m.len()),
+            .None => acc = acc.wrapping_add(1u64),
+        }
+    }
+    acc
+}

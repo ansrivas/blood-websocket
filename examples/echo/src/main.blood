@@ -1,0 +1,105 @@
+/// `blood_ws_echo` entry point: an HTTP server that upgrades `/ws` to an RFC 6455 WebSocket.
+namespace blood_ws_echo
+
+/// Runs the HTTP server plus its dedicated poller thread. Must be called inside a scope that
+/// provides only `std.sys.Host` and `std.sys.Threads.Live`, so the poller thread can be spawned
+/// before any stateful HTTP service layers exist.
+priv fn run_echo(port: u16) -> u8
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads } {
+    let opened: Result<std.sys.Poller, std.sys.IoError> = try {
+        .Ok(std.sys.Poll.open()?)
+    } catch {
+        e => .Err(e),
+    }
+    let poll: std.sys.Poller = match move opened {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("blood_ws_echo: could not open poller")
+            return 1u8
+        },
+    }
+    let wake_token: std.sys.Token = std.sys.Token { raw: WAKE_TOKEN_RAW }
+    let waker_res: Result<std.sys.Waker, std.sys.IoError> = try {
+        .Ok(poll.waker(wake_token)?)
+    } catch {
+        e => .Err(e),
+    }
+    let waker: std.sys.Waker = match move waker_res {
+        .Ok(w) => w,
+        .Err(_) => {
+            std.sys.Poll.close(mut poll) ?? ()
+            std.sys.Stdio.eprintln("blood_ws_echo: could not create poller waker")
+            return 1u8
+        },
+    }
+    let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+    let inbox: std.sync.Shared<std.sync.Mutex<Inbox>> = std.sync.Shared.new_mutex(Inbox.new())
+    let thread_arg = PollerArg {
+        poll: move poll,
+        inbox: std.sync.Shared.share(inbox),
+        stop: std.sync.Shared.share(stop),
+    }
+    let spawned: Result<std.sys.Thread<()>, std.sys.Thread.SpawnError<PollerArg>> = std.sys.Thread.spawn(
+        move thread_arg,
+        std.sys.Thread.Options { name: Option.Some("ws-poller"), stack_bytes: Option.None },
+        poller_main,
+    )
+    let poller_thread: std.sys.Thread<()> = match move spawned {
+        .Ok(t) => t,
+        .Err(failure) => {
+            let PollerArg { poll: dead_poll, inbox: dead_inbox, stop: dead_stop } = move failure.arg
+            std.sys.Poll.close(mut dead_poll) ?? ()
+            std.sync.Shared.release_mutex(move dead_inbox)
+            std.sync.Shared.release_atomic(move dead_stop)
+            std.sys.Waker.release(move waker)
+            std.sync.Shared.release_mutex(move inbox)
+            std.sync.Shared.release_atomic(move stop)
+            std.sys.Stdio.eprintln("blood_ws_echo: could not spawn poller thread")
+            return 1u8
+        },
+    }
+    std.sys.Stdio.eprintln("blood_ws_echo: ws://127.0.0.1:${port}/ws")
+    let served: u8 = provide {
+        EchoExchange(inbox, waker),
+        http.Ticker.None,
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+    } {
+        let code: u8 = try {
+            http.serve_exchange(port, http.ServeOptions { tick_ms: Option.Some(0u64) })?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("blood_ws_echo: I/O error")
+                1u8
+            },
+            _ => {
+                std.sys.Stdio.eprintln("blood_ws_echo: invalid route table")
+                1u8
+            },
+        }
+        code
+    }
+    // Stop the poller, wake its wait, then join and release every shared handle.
+    std.sync.Shared.with(stop, |flag: std.sync.Atomic<bool>| { flag.store(true, std.sync.Ordering.Release) })
+    std.sys.Waker.wake(waker)
+    let _ = std.sys.Thread.join(move poller_thread)
+    std.sys.Waker.release(move waker)
+    std.sync.Shared.release_mutex(move inbox)
+    std.sync.Shared.release_atomic(move stop)
+    served
+}
+
+/// Parses the optional port argument (default 8080) and starts the server.
+pub fn main() -> u8 needs { std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    let port: u16 = if args.len() > 0u64 {
+        (std.num.parse_u64(args[0]) ?? 8080u64).to_u16()
+    } else {
+        8080u16
+    }
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        run_echo(port)
+    }
+}

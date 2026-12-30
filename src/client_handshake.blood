@@ -1,0 +1,101 @@
+/// RFC 6455 client-handshake request generation and response verification (port of
+/// `tungstenite::handshake::client`).
+namespace blood_websocket
+
+/// Generates the client's HTTP/1.1 upgrade request. `key` comes from [[generate_key]].
+pub fn generate_client_request(key: str, host: str, target: str, protocols: [str]) -> str fails { Error } {
+    if !key_is_valid(key) || host.len == 0u64 {
+        fail protocol_error(.InvalidSecWebSocketKey)
+    }
+    let host_bytes: [u8] = host
+    for b in host_bytes {
+        if b <= 0x20u8 || b >= 0x7fu8 { fail protocol_error(.InvalidSecWebSocketKey) }
+    }
+    let path: str = if target.len > 0u64 && target.byte(0u64) == 0x3fu8 {
+        let p = "/"
+        p.push(target)
+        p
+    } else {
+        target.clone()
+    };
+    if path.len == 0u64 || path.byte(0u64) != 0x2fu8 {
+        fail protocol_error(.WrongHttpMethod)
+    }
+    let path_bytes: [u8] = path
+    for b in path_bytes {
+        if b <= 0x20u8 || b >= 0x7fu8 || b == 0x23u8 { fail protocol_error(.WrongHttpMethod) }
+    }
+    let req: str = "GET "
+    req.push(path)
+    req.push(" HTTP/1.1\r\nHost: ")
+    req.push(host)
+    req.push("\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: ")
+    req.push(WS_VERSION)
+    req.push("\r\nSec-WebSocket-Key: ")
+    req.push(key)
+    req.push("\r\n")
+    if protocols.len > 0u64 {
+        req.push("Sec-WebSocket-Protocol: ")
+        let first: bool = true
+        let seen: Vec<str> = Vec.new()
+        for p in protocols {
+            if p.len == 0u64 { fail protocol_error(.SecWebSocketSubProtocolError { error: .InvalidSubProtocol }) }
+            let pb: [u8] = p
+            for b in pb {
+                if !http.is_tchar(b) { fail protocol_error(.SecWebSocketSubProtocolError { error: .InvalidSubProtocol }) }
+            }
+            for existing in seen {
+                if existing == p { fail protocol_error(.SecWebSocketSubProtocolError { error: .InvalidSubProtocol }) }
+            }
+            seen.push(p.clone())
+            if !first { req.push(", ") }
+            req.push(p)
+            first = false
+        }
+        req.push("\r\n")
+    }
+    req.push("\r\n")
+    req
+}
+
+/// Verifies a server's handshake response (RFC 6455 §4.1 client requirements).
+pub fn verify_client_response(
+    status: u16,
+    upgrade: Option<str>,
+    connection: Option<str>,
+    accept: Option<str>,
+    protocol: Option<str>,
+    extensions: Option<str>,
+    expected_accept: str,
+    requested: [str],
+) -> () fails { Error } {
+    if status != 101u16 { fail Error.Http { status } }
+    let .Some(upg) = upgrade else { fail protocol_error(.MissingUpgradeWebSocketHeader) }
+    if !eq_ci(upg, "websocket") { fail protocol_error(.MissingUpgradeWebSocketHeader) }
+    let .Some(conn) = connection else { fail protocol_error(.MissingConnectionUpgradeHeader) }
+    // RFC 6455 §4.1: a token list containing `Upgrade` (not necessarily the whole field value).
+    if !has_upgrade_token(conn) { fail protocol_error(.MissingConnectionUpgradeHeader) }
+    let .Some(acc) = accept else { fail protocol_error(.SecWebSocketAcceptKeyMismatch) }
+    if acc != expected_accept { fail protocol_error(.SecWebSocketAcceptKeyMismatch) }
+    // RFC 6455 §4.1: this client offers no extensions, so any extension selected by the
+    // server is unsolicited and must fail the handshake.
+    if extensions is Option.Some(_) { fail protocol_error(.UnsupportedExtension) }
+    let sent_any: bool = requested.len > 0u64
+    match protocol {
+        // RFC 6455 §4.2.2: the server may decline every offered subprotocol by omitting the
+        // header; that is a valid handshake (the client simply has no negotiated subprotocol).
+        .None => (),
+        .Some(got) => {
+            if !sent_any {
+                fail protocol_error(.SecWebSocketSubProtocolError { error: .ServerSentSubProtocolNoneRequested })
+            }
+            let found: bool = false
+            for want in requested {
+                if want == got { found = true }
+            }
+            if !found {
+                fail protocol_error(.SecWebSocketSubProtocolError { error: .InvalidSubProtocol })
+            }
+        },
+    }
+}

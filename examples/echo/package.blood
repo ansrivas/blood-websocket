@@ -1,0 +1,17 @@
+/// `blood_ws_echo`: WebSocket echo server built on `pkg/http`'s Exchange server and
+/// `blood_websocket` — the reference integration example.
+Package {
+    name: "blood_ws_echo"
+    version: "0.1.0"
+    entry: "blood_ws_echo.main"
+    caps: [.Clock, .Fs, .Net, .Process, .Env, .Stdio, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Env, .Stdio, .Random, .Scheduler]
+    batches: [
+        Batch { name: "echo", include: ["examples/echo/src/*.blood"], exclude: ["examples/echo/src/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["examples/echo/src/*_tests.blood"] }
+    ]
+    deps: [
+        Dep { name: "blood_websocket", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

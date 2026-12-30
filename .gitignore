@@ -1,0 +1,13 @@
+.blood/
+__pycache__/
+/bin/
+/echo
+/blood_websocket
+bench/rust/target/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj

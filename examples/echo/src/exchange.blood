@@ -1,0 +1,39 @@
+/// `pkg/http` Exchange layer wiring `blood_websocket` into the HTTP server.
+///
+/// `Outcome.Upgrade` detaches the socket from the reactor, so `on_upgrade` only enqueues the
+/// prepared `ServerConnection` and wakes the dedicated poller thread (never blocks the reactor).
+namespace blood_ws_echo
+
+/// Routes `/ws` to a WebSocket upgrade and hands detached connections to the poller inbox.
+pub layer EchoExchange(
+    inbox: std.sync.Shared<std.sync.Mutex<Inbox>>,
+    waker: std.sys.Waker,
+): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/ws", 1u32)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        match http.unmatched_response(req) {
+            .Some(answer) => return http.Outcome.Reply(answer),
+            .None => (),
+        }
+        match blood_websocket.accept_request(req, blood_websocket.AcceptOptions.new()) {
+            blood_websocket.AcceptOutcome.Accepted { head, .. } => {
+                http.Outcome.Upgrade { head, flight: http.FlightId.new(meta.route_id.to_u64()) }
+            },
+            blood_websocket.AcceptOutcome.Rejected { error, .. } => {
+                http.Outcome.Reply(blood_websocket.rejection_response(error))
+            },
+        }
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let config = blood_websocket.WebSocketConfig.new()
+            .with_max_write_buffer_size(SESSION_MAX_OUT)
+            .with_max_message_size(Option.Some(EXAMPLE_MAX_MESSAGE))
+        let conn = blood_websocket.ServerConnection.from_detached(move detached, config)
+        enqueue_connection(inbox, waker, move conn)
+        Option.None
+    }
+}
