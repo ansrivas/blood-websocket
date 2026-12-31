@@ -106,7 +106,7 @@ priv fn update_interest(mut poll: std.sys.Poller, fd: i32, bits: u8) -> bool nee
 }
 
 /// Deregisters and closes a session.
-priv fn drop_session(mut poll: std.sys.Poller, move s: Session) needs { std.sys.Net, std.sys.Poll } {
+priv fn drop_session(mut poll: std.sys.Poller, move s: Session) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let Session { conn, bits: _, drain_deadline_ms: _ } = move s
     let fd: i32 = conn.fd()
     std.sys.Poll.deregister(mut poll, fd) ?? ()
@@ -152,7 +152,7 @@ priv fn service_conn(
     fd: i32,
     bits: u8,
     deadline_ms: u64,
-) -> Served needs { std.sys.Net, std.sys.Poll } {
+) -> Served needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let new_bits: u8 = bits
     let new_deadline: u64 = deadline_ms
     let died: bool = false
@@ -219,7 +219,7 @@ priv fn service_conn(
 }
 
 /// Removes and drops the session at `idx`.
-priv fn drop_session_at(mut sessions: Vec<Session>, mut poll: std.sys.Poller, idx: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn drop_session_at(mut sessions: Vec<Session>, mut poll: std.sys.Poller, idx: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let popped: Option<Session> = try {
         .Some(sessions.swap_remove(idx)?)
     } catch {
@@ -232,7 +232,7 @@ priv fn drop_session_at(mut sessions: Vec<Session>, mut poll: std.sys.Poller, id
 }
 
 /// Dedicated poller thread: adds inbox connections, drives ready sessions, expires drains.
-priv fn poller_main(move arg: PollerArg) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn poller_main(move arg: PollerArg) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
     let PollerArg { poll, inbox, stop } = move arg
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let sessions: Vec<Session> = Vec.new<Session>()

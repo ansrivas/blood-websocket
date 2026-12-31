@@ -4,7 +4,7 @@ RFC 6455 WebSocket library for the [Blood](https://github.com/anomalyco/blood) l
 from [`tungstenite-rs`](vendor/tungstenite-rs) 0.30 and consumable by Blood's `pkg/http` HTTP
 server.
 
-Blood 0.0.28's `pkg/http` ships low-level frame helpers (`http.ws_decode_frame`,
+Blood 0.0.29's `pkg/http` ships low-level frame helpers (`http.ws_decode_frame`,
 `http.ws_encode_frame_into`, `http.websocket_accept_key`) and a client-side
 `http.WsClient`, but no server-side WebSocket library. `blood_websocket` fills that gap with a
 tungstenite-style protocol core and an `http` upgrade/session adapter:
@@ -36,7 +36,7 @@ make bench-e2e      # Blood vs Rust tungstenite echo benchmarks
 ./echo 8080         # ws://127.0.0.1:8080/ws
 ```
 
-Requires Blood `0.0.28` (pinned in `workspace.blood`). The workspace depends on `pkg/http`
+Requires Blood `0.0.29` (pinned in `workspace.blood`). The workspace depends on `pkg/http`
 from the Blood release tag (locked in `package.lock`). Rust benchmarks additionally need
 `cargo`/`rustc` (the vendored tungstenite crate is built offline).
 
@@ -44,7 +44,7 @@ from the Blood release tag (locked in `package.lock`). Rust benchmarks additiona
 
 ```
 workspace.blood                 workspace root (members: src, examples/echo, bench)
-src/package.blood               blood_websocket package (depends on pkg/http 0.0.28)
+src/package.blood               blood_websocket package (depends on pkg/http 0.0.29)
 src/error.blood                 Error, ProtocolError, CapacityError, SubProtocolError
 src/coding.blood                OpCode/Data/Control, CloseCode classification
 src/mask.blood                  4-byte frame masking (SIMD word loop + scalar tail)

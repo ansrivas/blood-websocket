@@ -9,7 +9,7 @@ Package {
         Batch { name: "bench", include: ["bench/src/*.blood"] }
     ]
     deps: [
-        Dep { name: "blood_websocket", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "blood_websocket", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

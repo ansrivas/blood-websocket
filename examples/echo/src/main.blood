@@ -5,7 +5,7 @@ namespace blood_ws_echo
 /// provides only `std.sys.Host` and `std.sys.Threads.Live`, so the poller thread can be spawned
 /// before any stateful HTTP service layers exist.
 priv fn run_echo(port: u16) -> u8
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads } {
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads, std.os.Libc } {
     let opened: Result<std.sys.Poller, std.sys.IoError> = try {
         .Ok(std.sys.Poll.open()?)
     } catch {
@@ -92,7 +92,7 @@ priv fn run_echo(port: u16) -> u8
 }
 
 /// Parses the optional port argument (default 8080) and starts the server.
-pub fn main() -> u8 needs { std.sys.Env } {
+pub fn main() -> u8 needs { std.sys.Env, std.os.Libc } {
     let args: Vec<str> = std.os.args()
     provide { std.sys.Host, std.sys.Threads.Live } {
         let port: u16 = if args.len() == 0u64 {

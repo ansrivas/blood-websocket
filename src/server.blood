@@ -137,7 +137,7 @@ pub fn ServerConnection.wants_write(c: ServerConnection) -> bool {
 }
 
 /// One non-blocking recv directly into the protocol codec's input buffer (no scratch copy).
-priv fn ServerConnection.recv_step(mut c: ServerConnection, max: u64) -> RecvStep needs { std.sys.Net } {
+priv fn ServerConnection.recv_step(mut c: ServerConnection, max: u64) -> RecvStep needs { std.sys.Net, std.os.Libc } {
     let f = std.os.from_raw(c.fd)
     let r: Result<u64, std.sys.IoError> = try {
         .Ok(std.sys.Net.recv_upto(f, mut c.ws.codec.in_buffer, max)?)
@@ -159,7 +159,7 @@ priv fn ServerConnection.recv_step(mut c: ServerConnection, max: u64) -> RecvSte
 /// Enqueues pending automatic replies, then sends queued bytes until the socket blocks or the
 /// out buffer drains. Re-enqueues a pending Pong/Close reply after draining so a reply that did
 /// not fit earlier is never stranded behind an empty buffer.
-pub fn ServerConnection.pump_out(mut c: ServerConnection) -> OutFlow needs { std.sys.Net } {
+pub fn ServerConnection.pump_out(mut c: ServerConnection) -> OutFlow needs { std.sys.Net, std.os.Libc } {
     if c.finished { return OutFlow.Ended }
     while true {
         let enqueue_err: Option<Error> = try {
@@ -230,7 +230,7 @@ priv fn ServerConnection.finish(mut c: ServerConnection, move end: ReadFlow) -> 
 
 /// Queues a Close frame for a fatal error behind any output already accepted, then drains it.
 /// `.Failed` is reported by [[finish_ending]] once the peer hangs up.
-priv fn ServerConnection.fail_with_close(mut c: ServerConnection, move error: Error) -> ReadFlow needs { std.sys.Net } {
+priv fn ServerConnection.fail_with_close(mut c: ServerConnection, move error: Error) -> ReadFlow needs { std.sys.Net, std.os.Libc } {
     // Skipped when we already sent Close or the transport hit EOF: there is nobody to tell.
     if c.ws.can_write() {
         abort_with_close(mut c.ws, CloseFrame { code: CloseCode.from_u16(close_code_for_error(error)), reason: "protocol error" })
@@ -243,7 +243,7 @@ priv fn ServerConnection.fail_with_close(mut c: ServerConnection, move error: Er
 /// drained), then discard input until EOF or a transport error. Closing with unread input makes
 /// TCP send RST, which can destroy the Close frame before the peer reads it (RFC 6455 §7.1.1).
 /// Drivers bound the wait via [[needs_drain]].
-priv fn ServerConnection.finish_ending(mut c: ServerConnection) -> ReadFlow needs { std.sys.Net } {
+priv fn ServerConnection.finish_ending(mut c: ServerConnection) -> ReadFlow needs { std.sys.Net, std.os.Libc } {
     match c.pump_out() {
         OutFlow.Pending => return ReadFlow.Blocked,
         OutFlow.Drained => (),
@@ -264,7 +264,7 @@ priv fn ServerConnection.finish_ending(mut c: ServerConnection) -> ReadFlow need
 
 /// Shared read engine. `pump_first` sends queued output before reading; deferred callers pump
 /// once per echo batch themselves but still pump on close/failure drain paths.
-priv fn ServerConnection.read_message_impl(mut c: ServerConnection, pump_first: bool) -> ReadFlow needs { std.sys.Net } {
+priv fn ServerConnection.read_message_impl(mut c: ServerConnection, pump_first: bool) -> ReadFlow needs { std.sys.Net, std.os.Libc } {
     if c.finished { return ReadFlow.Closed }
     if ServerConnection.ending(c) { return c.finish_ending() }
     let recvs: u64 = 0u64
@@ -311,13 +311,13 @@ priv fn ServerConnection.read_message_impl(mut c: ServerConnection, pump_first: 
 
 /// Reads and decodes the next complete message, flushing pending replies and reading from
 /// the socket as needed. Never blocks: returns `.Blocked` when poll readiness is required.
-pub fn ServerConnection.read_message(mut c: ServerConnection) -> ReadFlow needs { std.sys.Net } {
+pub fn ServerConnection.read_message(mut c: ServerConnection) -> ReadFlow needs { std.sys.Net, std.os.Libc } {
     c.read_message_impl(true)
 }
 
 /// Like [[read_message]] but does not pre-flush queued output, so an event loop can read and
 /// queue a batch of echoes before one [[pump_out]]. Close/error drain paths still flush.
-pub fn ServerConnection.read_message_deferred(mut c: ServerConnection) -> ReadFlow needs { std.sys.Net } {
+pub fn ServerConnection.read_message_deferred(mut c: ServerConnection) -> ReadFlow needs { std.sys.Net, std.os.Libc } {
     c.read_message_impl(false)
 }
 
@@ -357,7 +357,7 @@ pub fn ServerConnection.queue_message(mut c: ServerConnection, move msg: Message
 }
 
 /// Queues one message (server frames are unmasked) and attempts to write it immediately.
-pub fn ServerConnection.write_message(mut c: ServerConnection, move msg: Message) -> WriteFlow needs { std.sys.Net } {
+pub fn ServerConnection.write_message(mut c: ServerConnection, move msg: Message) -> WriteFlow needs { std.sys.Net, std.os.Libc } {
     match c.pump_out() {
         OutFlow.Failed { error } => return WriteFlow.Failed { error },
         OutFlow.Ended => return WriteFlow.Closed,
@@ -377,7 +377,7 @@ pub fn ServerConnection.write_message(mut c: ServerConnection, move msg: Message
 }
 
 /// Queues a Close frame (if still active) and flushes it as far as the socket allows.
-pub fn ServerConnection.close(mut c: ServerConnection, code: Option<CloseFrame>) -> OutFlow needs { std.sys.Net } {
+pub fn ServerConnection.close(mut c: ServerConnection, code: Option<CloseFrame>) -> OutFlow needs { std.sys.Net, std.os.Libc } {
     // Make room first so a full out buffer on a writable socket cannot refuse the Close.
     match c.pump_out() {
         OutFlow.Failed { error } => return OutFlow.Failed { error },
@@ -396,12 +396,12 @@ pub fn ServerConnection.close(mut c: ServerConnection, code: Option<CloseFrame>)
 }
 
 /// Flushes queued bytes without writing new messages.
-pub fn ServerConnection.flush(mut c: ServerConnection) -> OutFlow needs { std.sys.Net } {
+pub fn ServerConnection.flush(mut c: ServerConnection) -> OutFlow needs { std.sys.Net, std.os.Libc } {
     c.pump_out()
 }
 
 /// Closes the underlying descriptor. Consumes the connection.
-pub fn ServerConnection.close_transport(move c: ServerConnection) needs { std.sys.Net } {
+pub fn ServerConnection.close_transport(move c: ServerConnection) needs { std.sys.Net, std.os.Libc } {
     let f = std.os.from_raw(c.fd)
     std.sys.Net.close_quiet(move f)
 }

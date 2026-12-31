@@ -56,7 +56,7 @@ priv fn drain_peer(peer: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net } {
 }
 
 test "a protocol error keeps replies already queued for earlier valid messages" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
         let wire = client_frame(true, .Data(.Text), b"valid", MASK)
         wire.push_bytes(b"\x81\x02hi") // unmasked client frame
         let (local, peer) = std.sys.Unix.pair_nonblocking()?
@@ -79,7 +79,7 @@ test "a protocol error keeps replies already queued for earlier valid messages" 
 }
 
 test "a protocol error does not discard a close frame we already queued" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
         let (local, peer) = std.sys.Unix.pair_nonblocking()?
         let conn = ServerConnection.from_raw(std.os.into_raw(move local), std.bytes.Bytes.from_vec(b"\x81\x02hi"), WebSocketConfig.new())
         assert conn.queue_message(Message.Close(Option.Some(CloseFrame { code: .Normal, reason: "" }))) is QueueFlow.Queued
@@ -92,7 +92,7 @@ test "a protocol error does not discard a close frame we already queued" {
 }
 
 test "a protocol error after a partial write still sends whole frames then close" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
         let (local, peer) = std.sys.Unix.pair_nonblocking()?
         let conn = ServerConnection.from_raw(std.os.into_raw(move local), std.bytes.Bytes.from_vec(b"\x81\x02hi"), WebSocketConfig.new())
         let size: u64 = 4_194_304u64
@@ -115,7 +115,7 @@ test "a protocol error after a partial write still sends whole frames then close
 }
 
 test "close flushes a full out buffer instead of failing" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
         let (local, peer) = std.sys.Unix.pair_nonblocking()?
         let cfg = WebSocketConfig.new().with_max_write_buffer_size(8u64)
         let conn = ServerConnection.from_raw(std.os.into_raw(move local), std.bytes.Bytes.new(), cfg)
@@ -128,7 +128,7 @@ test "close flushes a full out buffer instead of failing" {
 }
 
 test "fatal drain keeps wants_read consistent" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
         let (local, peer) = std.sys.Unix.pair_nonblocking()?
         let conn = ServerConnection.from_raw(std.os.into_raw(move local), std.bytes.Bytes.from_vec(b"\x81\x02hi"), WebSocketConfig.new())
         let size: u64 = 4_194_304u64
@@ -156,7 +156,7 @@ test "fatal drain keeps wants_read consistent" {
 }
 
 test "failed terminal connection reports finished" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
         let (local, peer) = std.sys.Unix.pair_nonblocking()?
         let conn = ServerConnection.from_raw(std.os.into_raw(move local), std.bytes.Bytes.from_vec(b"\x81\x02hi"), WebSocketConfig.new())
         assert conn.read_message_deferred() is ReadFlow.Blocked
@@ -177,7 +177,7 @@ test "failed terminal connection reports finished" {
 }
 
 test "needs_drain implies exactly one readiness" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
         let (local, peer) = std.sys.Unix.pair_nonblocking()?
         let conn = ServerConnection.from_raw(std.os.into_raw(move local), std.bytes.Bytes.from_vec(b"\x81\x02hi"), WebSocketConfig.new())
         let size: u64 = 4_194_304u64
@@ -200,7 +200,7 @@ test "needs_drain implies exactly one readiness" {
 }
 
 test "clean close delivers close then drains trailing input and finishes" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
         let (local, peer) = std.sys.Unix.pair_nonblocking()?
         let wire = client_frame(true, .Control(.Close), b"\x03\xe8", MASK)
         wire.push_bytes(b"trailing input")
@@ -232,7 +232,7 @@ test "clean close delivers close then drains trailing input and finishes" {
 }
 
 test "a transport failure leaves nothing readable or writable" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
         let conn = ServerConnection.from_raw(-1i32, std.bytes.Bytes.new(), WebSocketConfig.new())
         assert conn.read_message_deferred() is ReadFlow.Failed { .. }
         assert conn.is_terminated() && !conn.can_read() && !conn.can_write()
