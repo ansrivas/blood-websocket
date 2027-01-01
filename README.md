@@ -4,7 +4,7 @@ RFC 6455 WebSocket library for the [Blood](https://github.com/anomalyco/blood) l
 from [`tungstenite-rs`](vendor/tungstenite-rs) 0.30 and consumable by Blood's `pkg/http` HTTP
 server.
 
-Blood 0.0.29's `pkg/http` ships low-level frame helpers (`http.ws_decode_frame`,
+Blood 0.0.30's `pkg/http` ships low-level frame helpers (`http.ws_decode_frame`,
 `http.ws_encode_frame_into`, `http.websocket_accept_key`) and a client-side
 `http.WsClient`, but no server-side WebSocket library. `blood_websocket` fills that gap with a
 tungstenite-style protocol core and an `http` upgrade/session adapter:
@@ -36,7 +36,7 @@ make bench-e2e      # Blood vs Rust tungstenite echo benchmarks
 ./echo 8080         # ws://127.0.0.1:8080/ws
 ```
 
-Requires Blood `0.0.29` (pinned in `workspace.blood`). The workspace depends on `pkg/http`
+Requires Blood `0.0.30` (pinned in `workspace.blood`). The workspace depends on `pkg/http`
 from the Blood release tag (locked in `package.lock`). Rust benchmarks additionally need
 `cargo`/`rustc` (the vendored tungstenite crate is built offline).
 
@@ -44,7 +44,7 @@ from the Blood release tag (locked in `package.lock`). Rust benchmarks additiona
 
 ```
 workspace.blood                 workspace root (members: src, examples/echo, bench)
-src/package.blood               blood_websocket package (depends on pkg/http 0.0.29)
+src/package.blood               blood_websocket package (depends on pkg/http 0.0.30)
 src/error.blood                 Error, ProtocolError, CapacityError, SubProtocolError
 src/coding.blood                OpCode/Data/Control, CloseCode classification
 src/mask.blood                  4-byte frame masking (SIMD word loop + scalar tail)
@@ -258,7 +258,7 @@ Deliberate differences:
 
 ## Benchmarks and comparisons
 
-All numbers below are from one machine (Apple silicon macOS, Blood 0.0.28 `-O3`, `rustc 1.101.0`
+All numbers below are from one machine (Apple silicon macOS, Blood 0.0.30 `-O3`, `rustc 1.101.0`
 release with `overflow-checks = true`, matching Blood's release overflow checks). Nothing is
 CPU-pinned; run-to-run noise is large (often 10-30%+, and absolute values shifted between runs as
 the machine state changed), so compare ratios and rerun before drawing conclusions. Each table
@@ -281,27 +281,28 @@ Same payloads and comparison layer on one machine. Blood uses `blood_ws_bench`
   excludes client RNG/masking cost on both sides and measures protocol/framing/allocations only.
   `64b` and `8k` are binary; `text` is a 64-byte UTF-8 text message.
 
-Medians of one fresh `blood bench --samples 15` run (Blood 0.0.28 `-O3`) and one 7-sample Rust
+Medians of one fresh `blood bench --samples 15` run (Blood 0.0.30 `-O3`) and one 7-sample Rust
 run after warmup. `MB/s = 10^6 bytes/s` (Blood's `blood bench` convention).
 
 | Operation | Payload | Blood (ns/iter) | Blood (MB/s) | Rust tungstenite (ns/iter) | Rust tungstenite (MB/s) | Blood / Rust throughput |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Frame encode, unmasked | 32 KiB | 305.0 | 107,427 | 362.2 | 90,461 | **1.19×** |
-| Frame encode, masked | 32 KiB | 844.6 | 38,795 | 815.7 | 40,173 | **0.97×** |
-| Frame decode, unmasked (full read path) | 32 KiB | 691.5 | 47,390 | 967.7 | 33,862 | **1.40×** |
-| Frame decode, masked (server unmask) | 32 KiB | 1,437.9 | 22,789 | 1,136.9 | 28,822 | **0.79×** |
-| Fragmented text read (16 × 256 B) | 4 KiB | 729.5 | 5,615 | 872.6 | 4,694 | **1.20×** |
-| Binary echo round-trip (protocol core) | 8 KiB | 640.1 | 12,799 | 1,082.7 | 7,566 | **1.69×** |
-| Binary echo round-trip (protocol core) | 64 B | 77.13 | 830 | 114.4 | 560 | **1.48×** |
-| Text echo round-trip (protocol core) | 64 B | 83.13 | 770 | 125.1 | 512 | **1.50×** |
+| Frame encode, unmasked | 32 KiB | 280.9 | 116,645 | 338.4 | 96,832 | **1.20×** |
+| Frame encode, masked | 32 KiB | 709.9 | 46,156 | 743.7 | 44,060 | **1.05×** |
+| Frame decode, unmasked (full read path) | 32 KiB | 655.2 | 50,015 | 933.2 | 35,113 | **1.42×** |
+| Frame decode, masked (server unmask) | 32 KiB | 1,156.4 | 28,337 | 1,096.8 | 29,876 | **0.95×** |
+| Fragmented text read (16 × 256 B) | 4 KiB | 657.5 | 6,230 | 818.6 | 5,004 | **1.25×** |
+| Binary echo round-trip (protocol core) | 8 KiB | 613.5 | 13,352 | 1,010.5 | 8,107 | **1.65×** |
+| Binary echo round-trip (protocol core) | 64 B | 68.41 | 936 | 112.1 | 571 | **1.64×** |
+| Text echo round-trip (protocol core) | 64 B | 67.03 | 955 | 122.0 | 525 | **1.82×** |
 
 > **How to read this table:** `Blood / Rust throughput` > 1 means Blood moves more bytes per
 > second; < 1 means Rust is faster. Lower ns/iter is better. Single-run medians are noisy on this
 > machine (especially masked encode/decode: across repeated runs Blood masked encode ranged
-> ~39,000-64,000 MB/s and masked decode ~23,000-33,000 MB/s, while Rust was ~40,000-43,000 and
-> ~29,000 respectively). Rust led masked decode in the latest two runs; do not claim a Blood win
-> on masked rows, and do not over-read rows under ~1.2×. Correctness of every operation is covered
-> by the unit and e2e suites, not inferred from these checksums.
+> ~39,000-64,000 MB/s and masked decode ~23,000-33,000 MB/s, while Rust was ~40,000-44,000 and
+> ~29,000-30,000 respectively). The latest 0.0.30 run has masked parity (1.05× and 0.95×), while
+> earlier runs had Rust ahead on masked decode; do not claim a reliable Blood win on masked rows,
+> and do not over-read rows under ~1.2×. Correctness of every operation is covered by the unit
+> and e2e suites, not inferred from these checksums.
 
 **Correction.** Earlier versions of this table claimed 15× on 64 B echoes and 3× on 8 KiB. That was
 mostly a harness artifact: tungstenite zero-fills its default 128 KiB read buffer before every
@@ -315,9 +316,9 @@ why both sides are called out explicitly.)
 
 | Existing helper | Time (ns/iter) | Throughput (MB/s) | Why it differs from this library |
 | --- | ---: | ---: | --- |
-| `http.ws_encode_frame_into` unmasked 32 KiB | 300.9 | 108,892 | Same framing approach as our encoder |
-| `http.ws_decode_frame` unmasked 32 KiB | 716.9 | 45,705 | Parses a caller-owned slice directly; no stream buffer copy or owned payload |
-| `blood_websocket.apply_mask` (copy + mask) 32 KiB | 553.2 | 59,231 | SIMD 32-byte blocks + scalar tail |
+| `http.ws_encode_frame_into` unmasked 32 KiB | 274.2 | 119,484 | Same framing approach as our encoder |
+| `http.ws_decode_frame` unmasked 32 KiB | 359.7 | 91,090 | Parses a caller-owned slice directly; no stream buffer copy or owned payload |
+| `blood_websocket.apply_mask` (copy + mask) 32 KiB | 541.8 | 60,484 | SIMD 32-byte blocks + scalar tail |
 
 **Interpretation.** Blood leads clearly on unmasked encode/decode, fragmented text, and protocol
 echo rows; masked encode/decode are noisy and have not been a reliable Blood win (Rust led masked
@@ -344,14 +345,14 @@ echoed payload bytes/s`.
 
 | Metric | Workload | Blood HTTP echo | Rust tungstenite echo | Blood / Rust |
 | --- | --- | ---: | ---: | ---: |
-| Latency median | 64 B × 4000 sequential RTT | 15.2 µs | 15.1 µs | **1.003× slower** |
-| Latency p99 | 64 B × 4000 sequential RTT | 21.0 µs | 20.4 µs | **1.03× slower** |
-| Throughput, 1 conn | 32 KiB × window 32 | 4,231 MB/s | 4,540 MB/s | **0.93×** |
-| Throughput, 1 conn | 4 KiB × window 32 | 1,752 MB/s | 1,446 MB/s | **1.21×** |
-| Throughput, 1 conn | 1 KiB × window 128 | 506 MB/s | 441 MB/s | **1.15×** |
-| Throughput, 1 conn | 64 B × window 256 | 35.6 MB/s | 33.6 MB/s | **1.06×** |
-| Throughput, 8 conns | 16 KiB × window 16 | 4,899 MB/s | 2,965 MB/s | **1.65×** |
-| Throughput, 8 conns | 32 KiB × window 32 | 5,866 MB/s | 4,410 MB/s | **1.33×** |
+| Latency median | 64 B × 4000 sequential RTT | 15.2 µs | 15.0 µs | **1.008× slower** |
+| Latency p99 | 64 B × 4000 sequential RTT | 22.6 µs | 22.8 µs | **0.99×** |
+| Throughput, 1 conn | 32 KiB × window 32 | 4,188 MB/s | 4,227 MB/s | **0.99×** |
+| Throughput, 1 conn | 4 KiB × window 32 | 1,704 MB/s | 1,428 MB/s | **1.19×** |
+| Throughput, 1 conn | 1 KiB × window 128 | 461 MB/s | 424 MB/s | **1.09×** |
+| Throughput, 1 conn | 64 B × window 256 | 36.2 MB/s | 33.9 MB/s | **1.07×** |
+| Throughput, 8 conns | 16 KiB × window 16 | 4,999 MB/s | 2,960 MB/s | **1.69×** |
+| Throughput, 8 conns | 32 KiB × window 32 | 5,957 MB/s | 4,368 MB/s | **1.36×** |
 
 > **How to read this table:** “Blood / Rust” is Blood ÷ Rust (latency: lower is better;
 > throughput: higher is better). Leads under ~10–15% are within run-to-run noise here: the 32 KiB

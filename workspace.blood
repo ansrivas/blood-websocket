@@ -1,6 +1,6 @@
 /// `blood_websocket`: RFC 6455 WebSocket library ported from tungstenite-rs for Blood's HTTP server.
 Workspace {
-    toolchain: "0.0.29"
+    toolchain: "0.0.30"
     members: ["src", "examples/echo", "bench"]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
